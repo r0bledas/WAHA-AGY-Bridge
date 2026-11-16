@@ -2672,7 +2672,7 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
             cmd_token = body_clean.split()[0]
             send_whatsapp_message(
                 target_chat,
-                f"⚠️ Comando desconocido o inválido: {cmd_token}\nUsa /help para ver la lista de comandos disponibles."
+                f"⚠️ *Comando desconocido o inválido:* `{cmd_token}`\n\nUsa `/help` para ver la lista de comandos disponibles."
             )
             return
 
