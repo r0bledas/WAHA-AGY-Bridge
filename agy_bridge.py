@@ -26,6 +26,8 @@ import sqlite3
 import datetime
 import shutil
 
+import agy_accounts
+
 # Reconfigure stdout/stderr for unbuffered UTF-8 on Windows
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
@@ -77,6 +79,16 @@ AGENT_STATE_FILE = os.path.join(BASE_DIR, "agent_state.json")
 AGY_COOLDOWN_DEFAULT_HOURS = int(os.environ.get("AGY_COOLDOWN_DEFAULT_HOURS", "24"))
 HERMES_COOLDOWN_DEFAULT_MINUTES = int(os.environ.get("HERMES_COOLDOWN_DEFAULT_MINUTES", "30"))
 
+# ── Multi-account support (Windows Credential Manager profiles) ──
+# accounts.ps1 (shipped in the AGY-Portable repo under Windows/) snapshots and
+# swaps the "gemini:antigravity" vault credential, which is what agy actually
+# reads on Windows. The token file alone is ignored by the CLI there.
+agy_accounts.configure(AGY_DIR)
+ACCOUNTS_DIR = os.path.join(AGY_DIR, "data", "accounts")
+AGY_ACCOUNTS_ENABLED = agy_accounts.available()
+AGY_AUTO_ROTATE_ON_QUOTA = os.environ.get("AGY_AUTO_ROTATE_ON_QUOTA", "True").lower() == "true"
+AGY_QUOTA_COOLDOWN_HOURS = int(os.environ.get("AGY_QUOTA_COOLDOWN_HOURS", "168"))
+
 # DeepSeek models available to the Hermes backend (id, display label).
 HERMES_MODELS = [
     ("deepseek-flash", "DeepSeek V4.1 Flash"),
@@ -105,7 +117,11 @@ def get_agy_env():
 SESSIONS_FILE = os.path.join(BASE_DIR, "authorized_sessions.json")
 DOWNLOADS_DIR = os.path.join(BASE_DIR, "media", "downloads")
 MODELS_CACHE_TTL = 3600  # 1 hour
-DEFAULT_MODEL = "gemini-3.8-flash-medium"
+DEFAULT_MODEL = "claude-sonnet-5-5-low"
+# Reasoning effort for AGY turns. "low" keeps chat snappy (default effort made
+# the model "think" ~200 tokens even for "hey", costing 20-90s). Set AGY_EFFORT
+# in .env to medium/high if a task needs deeper reasoning.
+AGY_EFFORT = os.environ.get("AGY_EFFORT", "low")
 
 # Bot signature prefixes to immediately discard from incoming webhooks
 BOT_PREFIXES = ("🤖", "🔒", "🔓", "🟢", "⚠️", "🧹", "📋", "⏳", "⚙️", "🔄", "🔁")
@@ -373,6 +389,30 @@ def set_backend_cooldown(name, seconds):
     with lock:
         entry = agent_state["backends"].setdefault(name, {})
         entry["cooldown_until"] = time.time() + seconds
+        save_agent_state()
+
+
+def account_cooldown_remaining(name):
+    with lock:
+        entry = agent_state.setdefault("accounts", {}).get(name, {})
+        cd = entry.get("cooldown_until", 0) or 0
+    return max(0, int(cd - time.time()))
+
+
+def set_account_cooldown(name, seconds):
+    with lock:
+        agent_state.setdefault("accounts", {})[name] = {"cooldown_until": time.time() + seconds}
+        save_agent_state()
+
+
+def accounts_auto_enabled():
+    with lock:
+        return bool(agent_state.get("accounts_auto", AGY_AUTO_ROTATE_ON_QUOTA))
+
+
+def set_accounts_auto(enabled):
+    with lock:
+        agent_state["accounts_auto"] = bool(enabled)
         save_agent_state()
 
 
@@ -1247,6 +1287,57 @@ def _run_agy_turn(prompt, target_chat, session_key, model, continue_session, tur
     return reply
 
 
+def run_btw_query(target_chat, session_key, question):
+    """Executes an isolated, side question (/btw) without interrupting or polluting the active task/conversation."""
+    print(f"[Bridge] [{session_key}] Processing /btw side question: '{question[:50]}...'", flush=True)
+    typing_indicator = ContinuousTyping(target_chat)
+    typing_indicator.start()
+    try:
+        agent_name, _mode = resolve_agent(session_key)
+        # Check if an active turn is currently running
+        with lock:
+            active_turn = active_turns.get(session_key)
+            is_busy = active_turn is not None and not active_turn.is_completed.is_set()
+
+        # If question is just a status check or '?'
+        q_clean = question.strip()
+        if not q_clean or q_clean in ("?", "¿?", "status", "alive", "vivo"):
+            status_text = "🟢 *Turno en progreso:*" if is_busy else "⚪ *No hay turnos activos:*"
+            if is_busy:
+                elapsed = int(time.time() - getattr(active_turn, "start_time", time.time()))
+                msg = f"💡 [btw] {status_text}\nEl agente está ejecutando herramientas activamente ({elapsed}s transcurridos). Tu tarea principal no ha sido interrumpida."
+            else:
+                msg = f"💡 [btw] {status_text}\nEl sistema está listo para recibir nuevos prompts o tareas."
+            send_whatsapp_message(target_chat, msg)
+            return
+
+        # Execute lightweight single-shot prompt without --continue or bound conversation ID
+        if agent_name == "agy":
+            # Use quick flash model for /btw to keep it fast
+            btw_prompt = (
+                f"You are answering a quick side-question asked by the user via /btw while another task may be running. "
+                f"Answer concisely in plain text:\n\n{q_clean}"
+            )
+            # Run without continue_session so it doesn't touch the main thread
+            reply = run_agy_prompt(btw_prompt, model="gemini-3.8-flash-low", continue_session=False, turn=None, conversation_id=None)
+            clean_reply = (reply or "").strip()
+            if not clean_reply or clean_reply.startswith("⚠️"):
+                clean_reply = "No se pudo obtener respuesta inmediata para la consulta lateral."
+            send_whatsapp_message(target_chat, f"💡 [btw]:\n{clean_reply}")
+        else:
+            if hermes_backend is not None:
+                res = hermes_backend.run(q_clean, f"btw_{session_key}", 1, model="deepseek-flash", reasoning="none")
+                reply = res.get("text", "") or "No response from Hermes"
+                send_whatsapp_message(target_chat, f"💡 [btw]:\n{reply}")
+            else:
+                send_whatsapp_message(target_chat, "⚠️ Backend Hermes no disponible.")
+    except Exception as e:
+        print(f"[Bridge] Error in /btw query: {e}", flush=True)
+        send_whatsapp_message(target_chat, f"⚠️ Error en consulta /btw: {e}")
+    finally:
+        typing_indicator.stop()
+
+
 def send_tool_note(chat_id, text):
     """Send a tool progress note, coalescing identical notes within 1.5s."""
     now = time.time()
@@ -1621,6 +1712,8 @@ def run_agy_prompt(prompt, model=None, continue_session=False, turn=None, conver
 
         if model:
             cmd.extend(["--model", model])
+        if AGY_EFFORT:
+            cmd.extend(["--effort", AGY_EFFORT])
         if conversation_id:
             cmd.extend(["--conversation", conversation_id])
         elif continue_session:
@@ -1718,6 +1811,8 @@ def stream_agy_prompt(prompt, target_chat, model=None, continue_session=False, t
 
     if model:
         cmd.extend(["--model", model])
+    if AGY_EFFORT:
+        cmd.extend(["--effort", AGY_EFFORT])
     if conversation_id:
         cmd.extend(["--conversation", conversation_id])
     elif continue_session:
@@ -2080,6 +2175,116 @@ def handle_tunnel_restart(target_chat):
     except Exception as e:
         print(f"[Bridge] Exception triggering WMI restart: {e}", flush=True)
 
+def _fmt_cooldown(secs):
+    if secs <= 0:
+        return ""
+    h = int(secs // 3600)
+    m = int((secs % 3600) // 60)
+    if h:
+        return f"quota en {h}h {m:02d}m"
+    return f"quota en {m}m"
+
+
+def _handle_account_command(target_chat, session_key, body_clean):
+    """Owner-only multi-account commands: /accounts, /account <sub> <arg>."""
+    low = body_clean.lower()
+    parts = body_clean.split()
+    sub = parts[1].lower() if len(parts) > 1 else ""
+    arg = parts[2] if len(parts) > 2 else ""
+
+    if low in ("/accounts", "/account") or sub in ("list", "ls"):
+        profiles, err = agy_accounts.list_profiles()
+        if err and not profiles:
+            send_whatsapp_message(target_chat, f"⚠️ {err}")
+            return
+        cur, _ = agy_accounts.current_account()
+        cur_email = (cur or {}).get("email") or ""
+        lines = ["📋 *Cuentas AGY*"]
+        if not profiles:
+            lines.append("(sin perfiles guardados)")
+        for p in profiles:
+            name = p.get("name") or "?"
+            email = p.get("email") or "sin email"
+            marks = []
+            if p.get("active"):
+                marks.append("activa")
+            if p.get("current") or (email and email == cur_email):
+                marks.append("en uso")
+            cd = account_cooldown_remaining(name)
+            if cd:
+                marks.append(_fmt_cooldown(cd))
+            mark = (" [" + ", ".join(marks) + "]") if marks else ""
+            icon = "🔑" if p.get("has_credential") else "⚠️ sin credencial"
+            lines.append(f"{icon} *{name}* — {email}{mark}")
+        auto = accounts_auto_enabled()
+        lines.append("")
+        lines.append("Rotación automática: " + ("ON ✅" if auto else "OFF ❌") + " (/account auto on|off)")
+        send_whatsapp_message(target_chat, "\n".join(lines))
+        return
+
+    if sub == "use":
+        if not arg:
+            send_whatsapp_message(target_chat, "Uso: /account use <nombre>")
+            return
+        if active_turns.get(session_key):
+            send_whatsapp_message(target_chat, "⚠️ Hay una tarea en curso. Espera a que termine o usa /stop.")
+            return
+        rc, out = agy_accounts.activate(arg)
+        if rc != 0:
+            send_whatsapp_message(target_chat, f"⚠️ {out or 'No se pudo cambiar de cuenta.'}")
+            return
+        send_whatsapp_message(target_chat, f"🔄 *Cuenta activa:* {out}")
+        return
+
+    if sub == "save":
+        if not arg:
+            send_whatsapp_message(target_chat, "Uso: /account save <nombre>")
+            return
+        rc, out = agy_accounts.capture(arg)
+        if rc != 0:
+            send_whatsapp_message(target_chat, f"⚠️ {out or 'No se pudo guardar la cuenta.'}")
+            return
+        send_whatsapp_message(target_chat, f"💾 *Cuenta guardada:* {out}")
+        return
+
+    if sub == "status":
+        cur, err = agy_accounts.current_account()
+        if cur is None:
+            send_whatsapp_message(target_chat, f"⚠️ {err}")
+            return
+        if not cur.get("signed_in"):
+            send_whatsapp_message(target_chat, "⚠️ No hay sesión de agy en este equipo.")
+            return
+        prof = cur.get("profile") or "(sin perfil)"
+        send_whatsapp_message(target_chat, f"🔑 En uso: {cur.get('email')}\n📁 Perfil: {prof}")
+        return
+
+    if sub == "add":
+        if not arg:
+            send_whatsapp_message(target_chat, "Uso: /account add <nombre>")
+            return
+        send_whatsapp_message(
+            target_chat,
+            f"➕ Para añadir *{arg}*:\n"
+            "1. En la PC: ejecuta `agy`, escribe `/logout` y sal (`/exit`).\n"
+            "2. Ejecuta `agy` de nuevo e inicia sesión con la OTRA cuenta de Google.\n"
+            f"3. Aquí: envía `/account save {arg}`.",
+        )
+        return
+
+    if sub == "auto":
+        if arg in ("on", "off"):
+            set_accounts_auto(arg == "on")
+        auto = accounts_auto_enabled()
+        send_whatsapp_message(target_chat, "Rotación automática: " + ("ON ✅" if auto else "OFF ❌"))
+        return
+
+    send_whatsapp_message(
+        target_chat,
+        "Comandos: /accounts · /account use <n> · save <n> · add <n> · status · auto on|off",
+    )
+
+
 def get_help_message():
     return (
         "📋 *WhatsApp Agent Commands:*\n\n"
@@ -2094,7 +2299,14 @@ def get_help_message():
         "• `/switchagent` - Cycle to the next agent (agy <-> hermes)\n"
         "• `/switchagent agy|hermes` - Select an agent\n"
         "• `/switchagent status` - Show current agent & health\n"
+        "• `/accounts` - Listar cuentas de AGY guardadas (propietario)\n"
+        "• `/account use <nombre>` - Cambiar la cuenta activa al instante\n"
+        "• `/account save <nombre>` - Guardar el login actual como perfil\n"
+        "• `/account add <nombre>` - Instrucciones para añadir otra cuenta\n"
+        "• `/account status` - Ver cuenta en uso (propietario)\n"
+        "• `/account auto on|off` - Rotación automática al agotar cuota\n"
         "• `/stop` - Detener inmediatamente la tarea activa\n"
+        "• `/btw <pregunta>` - Pregunta lateral sin interrumpir la tarea activa ni gastar contexto\n"
         "• `/model` - View the active agent's models (AGY or DeepSeek)\n"
         "• `/model <name>` - Switch LLM model (e.g. `/model deepseek-v4-pro`)\n"
         "• `/model <name> <level>` - Switch model + thinking level (e.g. `/model deepseek-v4-pro high`)\n"
@@ -2193,6 +2405,13 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
             send_whatsapp_message(target_chat, "🔓 *Already unlocked.* Send a command or prompt.")
             return
 
+        # Command: /btw <pregunta> (Side-question that does NOT interrupt active tasks)
+        if body_clean.lower() == "/btw" or body_clean.lower().startswith("/btw "):
+            question = body_clean[4:].strip() if len(body_clean) > 4 else ""
+            t_btw = threading.Thread(target=run_btw_query, args=(target_chat, session_key, question), daemon=True)
+            t_btw.start()
+            return
+
         # Command: /stop, /cancel, /halt
         if body_clean.lower() in ["/stop", "/cancel", "/halt"]:
             interrupted = interrupt_active_turn(session_key, reason="Stopped by user command")
@@ -2260,6 +2479,22 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
                     arg = body_clean[len(prefix):].strip()
                     break
             switch_agent(session_key, target_chat, arg)
+            return
+
+        # Command: /accounts, /account ... (owner-only multi-account management)
+        if (
+            body_clean.lower() in ["/accounts", "/account"]
+            or body_clean.lower().startswith(("/accounts ", "/account "))
+        ):
+            if not is_owner_account(session_key, target_chat):
+                return
+            if not AGY_ACCOUNTS_ENABLED:
+                send_whatsapp_message(
+                    target_chat,
+                    "⚠️ accounts.ps1 no está en AGY_DIR\\Windows (¿release de AGY-Portable muy vieja?).",
+                )
+                return
+            _handle_account_command(target_chat, session_key, body_clean)
             return
 
         # Command: /help
@@ -2534,10 +2769,48 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
                 else:
                     final_reply = _run_agy_turn(actual_prompt, target_chat, session_key, active_model, continue_session, new_turn, typing_indicator)
                     if final_reply and agy_quota_hit(final_reply):
-                        reset_secs = parse_reset_seconds(final_reply) or (AGY_COOLDOWN_DEFAULT_HOURS * 3600)
-                        set_backend_cooldown("agy", reset_secs)
-                        final_reply = None
-                        send_whatsapp_message(target_chat, "💡 AGY quota reached. Use /switchagent to switch to Hermes.")
+                        reset_secs = parse_reset_seconds(final_reply) or (AGY_QUOTA_COOLDOWN_HOURS * 3600)
+                        rotated = False
+                        if AGY_ACCOUNTS_ENABLED:
+                            cur_info, _ = agy_accounts.current_account()
+                            cur_name = (cur_info or {}).get("profile") or ""
+                            if cur_name:
+                                set_account_cooldown(cur_name, reset_secs)
+                            candidate = None
+                            if accounts_auto_enabled() and not new_turn.is_interrupted.is_set():
+                                profiles, _err = agy_accounts.list_profiles()
+                                with lock:
+                                    accts = agent_state.setdefault("accounts", {})
+                                    now_ts = time.time()
+                                    candidates = [
+                                        p.get("name")
+                                        for p in profiles
+                                        if p.get("has_credential")
+                                        and p.get("name") != cur_name
+                                        and (accts.get(p.get("name") or "", {}).get("cooldown_until", 0) or 0) <= now_ts
+                                    ]
+                                candidate = candidates[0] if candidates else None
+                            if candidate:
+                                send_whatsapp_message(
+                                    target_chat,
+                                    f"↪️ Cuota agotada en *{cur_name or 'cuenta actual'}*. Cambiando a *{candidate}* y reintentando...",
+                                )
+                                rc, _out = agy_accounts.activate(candidate)
+                                if rc == 0:
+                                    retry_reply = _run_agy_turn(actual_prompt, target_chat, session_key, active_model, continue_session, new_turn, typing_indicator)
+                                    if retry_reply and agy_quota_hit(retry_reply):
+                                        set_account_cooldown(candidate, parse_reset_seconds(retry_reply) or (AGY_QUOTA_COOLDOWN_HOURS * 3600))
+                                        final_reply = None
+                                        send_whatsapp_message(target_chat, "💡 La otra cuenta también agotó su cuota. Usa /switchagent para cambiar a Hermes.")
+                                    else:
+                                        rotated = True
+                                        final_reply = retry_reply
+                                else:
+                                    final_reply = None
+                                    send_whatsapp_message(target_chat, "⚠️ No se pudo cambiar de cuenta. Usa /switchagent para cambiar a Hermes.")
+                        if not rotated and final_reply is None:
+                            set_backend_cooldown("agy", reset_secs)
+                            send_whatsapp_message(target_chat, "💡 AGY quota reached. Use /switchagent to switch to Hermes.")
             finally:
                 typing_indicator.stop()
 
@@ -2552,6 +2825,15 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
                 if final_reply and not str(final_reply).startswith("⚠️"):
                     chat_history[session_key] = True
                 save_sessions()
+
+            # Keep the active profile's credential snapshot fresh (tokens get
+            # refreshed by the CLI after successful turns).
+            if agent_name == "agy" and final_reply and not str(final_reply).startswith("⚠️"):
+                if AGY_ACCOUNTS_ENABLED and os.path.isdir(ACCOUNTS_DIR):
+                    try:
+                        agy_accounts.refresh_active()
+                    except Exception as e:
+                        print(f"[Bridge] account snapshot refresh failed: {e}", flush=True)
         finally:
             new_turn.is_completed.set()
             with lock:
