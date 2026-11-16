@@ -2667,12 +2667,12 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
 
         # Strict Slash Command Interceptor:
         # Any message that starts with "/" is strictly read as a command.
-        # If it reached here without matching any valid command, report invalid and return available commands.
+        # If it reached here without matching any valid command, report invalid and suggest /help.
         if body_clean.startswith("/"):
             cmd_token = body_clean.split()[0]
             send_whatsapp_message(
                 target_chat,
-                f"⚠️ *Unknown or invalid command:* `{cmd_token}`\n\n" + get_help_message()
+                f"⚠️ Comando desconocido o inválido: {cmd_token}\nUsa /help para ver la lista de comandos disponibles."
             )
             return
 
