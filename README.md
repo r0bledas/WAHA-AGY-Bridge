@@ -17,6 +17,13 @@ Two agent backends, one bridge:
   - Works in both self-chat ("Message Yourself") and external chats.
   - Unauthenticated chats are **100% silent** (zero feedback) unless the exact passphrase (`BRIDGE_PASSPHRASE`) is sent.
   - Automatic session lock after **10 minutes** of inactivity (`INACTIVITY_TIMEOUT_SECONDS`).
+- **Parallel `/btw` Side Queries**:
+  - Ask side questions, check status, or query syntax while heavy tasks are running without killing active processes or polluting main conversation context.
+- **Multi-Account Profile Management & Quota Auto-Rotation**:
+  - Save, switch, and inspect multiple Google Antigravity profiles on the fly via Windows Credential Manager snapshots (`/accounts`, `/account use <name>`).
+  - Automatic quota exhaustion detection and seamless failover rotation to the next ready profile.
+- **Conversation Session Browsing & Resumption**:
+  - Paginated interactive listing and switching across previous AGY sessions (`/conversation`, `/conversation-cli`, `/conversation-other`).
 - **Multi-agent routing**:
   - `/switchagent` - cycle to the next agent; `/switchagent agy|hermes` to select; `/switchagent status` for health.
   - **Streaming Hermes replies**: token deltas are batched into readable chunks (~400 chars / 2.5 s quiet), with the final result deduplicated so nothing repeats. Tool progress shows the tool **and its command/path** (e.g. `⚙️ Ejecutando: terminal (echo ...)`).
@@ -48,26 +55,56 @@ Two agent backends, one bridge:
 
 ## WhatsApp Slash Commands (Once Unlocked)
 
-| Command | Description |
-| :--- | :--- |
-| `/switchagent` | Cycle to the next agent (agy <-> hermes) |
-| `/switchagent agy` | Select AGY |
-| `/switchagent hermes` | Select Hermes (DeepSeek) |
-| `/switchagent status` | Show current agent and backend health |
-| `/model` | Show the active backend's models (AGY dynamic list or DeepSeek) |
-| `/model <id>` | Switch model (e.g. `/model deepseek-v4-pro`) |
-| `/model <id> <level>` | Switch model + thinking level (e.g. `/model deepseek-v4-pro high`) |
-| `/model refresh` | Force refresh the AGY model list |
-| `/reasoning` | Show the active model's thinking level (Hermes/DeepSeek) |
-| `/reasoning <level>` | Set that model's thinking level: `none`, `low`, `high`, `max` (remembered per model; aliases: `/thinking`, `/effort`) |
-| `/clear` | Clear chat context and start a fresh session for the active agent |
-| `/status` | Session status, active agent/model, context state, auto-lock countdown |
-| `/stop` | Stop the running AGY or Hermes turn |
-| `/restart` | Hard reset & reboot bridge tunnel if unresponsive (alias: `///restart`) |
-| `/lock` | Immediately lock the session for the current chat |
-| `/help` | Show available commands |
+### 💬 Conversation & Session Browsing
+| Command | Aliases / Subcommands | Description |
+| :--- | :--- | :--- |
+| `/conversation` | `/conversations`, `/conv` | View AGY conversations (paginated interactive list) |
+| `/conversation next` | `/conversation prev`, `next`, `prev` | Browse next or previous conversation page |
+| `/conversation p <#>` | `/conv p <#>` | Jump directly to page number `#` |
+| `/conversation <1-10>` | Reply `1`, `2`, ..., `10` | Select and resume a conversation from the active page |
+| `/conversation-cli` | `/conv-cli` | View and resume Host CLI (`agy`) conversations |
+| `/conversation-other` | `/conv-other` | View and resume Desktop / IDE conversations |
+| `/conversation new` | `/conv new`, `/conversation-new` | Unbind active conversation and start a clean session |
+| `/conversation info` | `/conv info`, `/conversation-info` | Inspect active conversation metadata and conversation ID |
 
-Aliases: `/agent`, `/harness` for `/switchagent`.
+### 🤖 Multi-Agent & Backend Routing
+| Command | Aliases | Description |
+| :--- | :--- | :--- |
+| `/switchagent` | `/agent`, `/harness` | Cycle between available agents (`agy` <-> `hermes`) |
+| `/switchagent agy` | `/agent agy` | Explicitly switch active backend to Google Antigravity |
+| `/switchagent hermes` | `/agent hermes` | Explicitly switch active backend to Hermes (DeepSeek) |
+| `/switchagent status` | `/agent status` | Display current active agent and backend operational status |
+
+### 👤 Multi-Account Management (Owner Only)
+| Command | Subcommands | Description |
+| :--- | :--- | :--- |
+| `/accounts` | `/account`, `/account list`, `/account ls` | List all saved Google AGY profiles, credential status, and cooldowns |
+| `/account use <name>` | `/account switch <name>` | Instantly switch active Google account profile in Windows Credential Manager |
+| `/account save <name>` | — | Snapshot and save the currently authenticated AGY credentials as profile `<name>` |
+| `/account add <name>` | — | Display step-by-step instructions to link a new Google account profile |
+| `/account status` | — | View detailed metadata of the currently active account profile |
+| `/account auto on` | `/account auto off` | Toggle automatic account rotation when AGY quota limits are reached |
+
+### 🧠 Model Selection & Reasoning Configuration
+| Command | Parameters / Aliases | Description |
+| :--- | :--- | :--- |
+| `/model` | `/models` | View live list of available models for active agent |
+| `/model <name>` | — | Switch LLM model (e.g. `/model gemini-3.8-flash-low` or `/model deepseek-v4-pro`) |
+| `/model <name> <level>`| — | Switch Hermes model + thinking level simultaneously (e.g. `/model deepseek-v4-pro high`) |
+| `/model refresh` | — | Force refresh the cached dynamic model list from `agy.exe models` |
+| `/reasoning` | `/thinking`, `/effort` | Show current thinking level for Hermes / DeepSeek |
+| `/reasoning <level>` | — | Set Hermes thinking level: `none`, `low`, `high`, `max` (remembered per model) |
+
+### ⚡ Execution Control, Side Queries & Maintenance
+| Command | Aliases | Description |
+| :--- | :--- | :--- |
+| `/btw <question>` | `/btw ?`, `/btw status` | Ask an isolated side-question or check running status without killing active tasks or polluting context |
+| `/stop` | `/cancel`, `/halt` | Immediately terminate the currently executing AGY or Hermes task |
+| `/clear` | `/reset`, `/new` | Clear current chat context and start a clean session for the active agent |
+| `/status` | — | Check remaining session timeout, active agent/model, thinking level, and conversation status |
+| `/lock` | `/logout`, `/exit` | Manually lock the WhatsApp session immediately |
+| `/restart` | `///restart` | Trigger safe WMI watchdog reboot of the bridge tunnel if unresponsive |
+| `/help` | `/commands` | Display complete list of available WhatsApp commands |
 
 ---
 
