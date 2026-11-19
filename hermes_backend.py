@@ -101,9 +101,13 @@ def sync_context():
             text = ""
 
         if text:
-            # Redact credentials before the context goes to the model provider.
-            text = text.replace("CHANGE_ME_WAHA_API_KEY", "[REDACTED_WAHA_API_KEY]")
-            text = text.replace("CHANGE_ME_PASSWORD", "[REDACTED_NEXUS_PASSWORD]")
+            # Redact credentials dynamically from environment before context goes to model provider.
+            waha_key = os.environ.get("WAHA_API_KEY", "")
+            nexus_pw = os.environ.get("NEXUS_PASS", "")
+            if waha_key:
+                text = text.replace(waha_key, "[REDACTED_WAHA_API_KEY]")
+            if nexus_pw:
+                text = text.replace(nexus_pw, "[REDACTED_NEXUS_PASSWORD]")
 
             # Hermes' terminal uses its own venv python, which lacks yt-dlp /
             # requests. Point the documented commands at the system Python.
