@@ -46,3 +46,6 @@ downloaded_apps/
 *.zip
 *.tar.gz
 keys/
+.agents/
+*.jsonl
+*_state.json
