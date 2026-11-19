@@ -256,19 +256,24 @@ def fetch_dynamic_models(force_refresh=False):
             ]
         return list(cached_models)
 
-def refresh_my_accounts():
+def refresh_my_accounts(max_retries=6, retry_delay=3):
     global MY_ACCOUNTS
-    try:
-        r = requests.get(f"{WAHA_URL}/api/sessions/default", headers={"X-Api-Key": WAHA_API_KEY}, timeout=5)
-        if r.status_code == 200:
-            me = r.json().get("me", {})
-            with lock:
-                if me.get("id"):
-                    MY_ACCOUNTS.add(me["id"])
-                if me.get("lid"):
-                    MY_ACCOUNTS.add(me["lid"])
-    except Exception as e:
-        print(f"[Bridge] Error fetching my accounts: {e}", flush=True)
+    for attempt in range(max_retries):
+        try:
+            r = requests.get(f"{WAHA_URL}/api/sessions/default", headers={"X-Api-Key": WAHA_API_KEY}, timeout=5)
+            if r.status_code == 200:
+                me = r.json().get("me", {})
+                with lock:
+                    if me.get("id"):
+                        MY_ACCOUNTS.add(me["id"])
+                    if me.get("lid"):
+                        MY_ACCOUNTS.add(me["lid"])
+                return
+        except Exception as e:
+            if attempt < max_retries - 1:
+                time.sleep(retry_delay)
+            else:
+                print(f"[Bridge] Error fetching my accounts after {max_retries} attempts: {e}", flush=True)
 
 def is_owner_account(session_key, target_chat=None):
     """Returns True if the session_key or target_chat belongs to the bridge owner."""
@@ -2045,6 +2050,18 @@ def stream_agy_prompt(prompt, target_chat, model=None, continue_session=False, t
             sent_norm.append(leftover_norm)
             send_whatsapp_message(target_chat, f"🤖 AGY:\n{leftover}")
 
+    # Check for Gemini safety filter blocks in final_response or stderr
+    combined_err_blob = " ".join([str(final_response or "")] + stderr_lines)
+    if re.search(r"blocked by Gemini's filters|PROHIBITED_CONTENT|SAFETY_BLOCK|finishReason.*SAFETY", combined_err_blob, re.IGNORECASE):
+        safety_msg = (
+            "⚠️ *Bloqueo de Filtro de Seguridad (Gemini)*\n\n"
+            "Esta petición fue bloqueada por los filtros de contenido de Gemini.\n"
+            "• Reformula la pregunta en términos de análisis técnico/arquitectura, o\n"
+            "• Usa `/model claude-sonnet-5-5-high` o `/switchagent` para cambiar a Claude o Hermes."
+        )
+        send_whatsapp_message(target_chat, safety_msg)
+        return "⚠️ Blocked by Gemini safety filters"
+
     # If final response exists, send only the part not already delivered.
     if final_response:
         clean_final = final_response.strip()
@@ -2055,13 +2072,14 @@ def stream_agy_prompt(prompt, target_chat, model=None, continue_session=False, t
                 sent_norm.append(delta_norm)
                 send_whatsapp_message(target_chat, f"🤖 AGY:\n{delta_norm}")
         return clean_final or "OK"
-    elif not has_sent_intermediate and not sent_norm:
+    elif not sent_norm:
         if stderr_lines:
             err_msg = "\n".join(stderr_lines[-5:])
             send_whatsapp_message(target_chat, f"⚠️ Error en AGY: {err_msg}")
             return f"⚠️ Error: {err_msg}"
-        send_whatsapp_message(target_chat, "🤖 AGY termino la ejecucion sin generar salida de texto.")
-        return "(No output generated)"
+        if not has_sent_intermediate:
+            send_whatsapp_message(target_chat, "🤖 AGY termino la ejecucion sin generar salida de texto.")
+            return "(No output generated)"
     return "OK"
 
 def format_model_list(current_model, force_refresh=False):
@@ -2147,16 +2165,12 @@ def handle_tunnel_restart(target_chat):
     restart_script = os.path.join(BASE_DIR, "restart_tunnel_worker.ps1")
     ps_content = (
         "Start-Sleep -Seconds 3\n"
-        "$pids = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*agy_bridge.py*' -and $_.ProcessId -ne $PID } | Select-Object -ExpandProperty ProcessId\n"
+        "$pids = Get-CimInstance Win32_Process | Where-Object { ($_.CommandLine -like '*agy_bridge.py*' -or $_.CommandLine -like '*supervisor.py*') -and $_.ProcessId -ne $PID } | Select-Object -ExpandProperty ProcessId\n"
         "foreach ($p in $pids) {\n"
         "    try { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue } catch {}\n"
         "}\n"
         "Start-Sleep -Seconds 1\n"
-        "try {\n"
-        "    schtasks /run /tn 'WAHA_Bridge'\n"
-        "} catch {\n"
-        "    Start-Process -FilePath 'C:\\Program Files\\Python311\\python.exe' -ArgumentList '-u C:\\waha\\agy_bridge.py' -WorkingDirectory 'C:\\waha' -WindowStyle Hidden -RedirectStandardOutput 'C:\\waha\\bridge_stdout.log' -RedirectStandardError 'C:\\waha\\bridge_stderr.log'\n"
-        "}\n"
+        "Start-Process -FilePath 'C:\\Program Files\\Python311\\python.exe' -ArgumentList '-u C:\\waha\\agy_bridge.py' -WorkingDirectory 'C:\\waha' -WindowStyle Hidden -RedirectStandardOutput 'C:\\waha\\bridge_stdout.log' -RedirectStandardError 'C:\\waha\\bridge_stderr.log'\n"
     )
     try:
         with open(restart_script, "w", encoding="utf-8") as f:
@@ -2434,6 +2448,23 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
             send_whatsapp_message(
                 target_chat,
                 "🔒 *Session Locked*\nAGY access has been locked for this chat. Send the passphrase to unlock again."
+            )
+            return
+
+        # Command: /unfreeze or /resetcooldown
+        if body_clean.lower() in ["/unfreeze", "/resetcooldown", "/cooldown"]:
+            interrupt_active_turn(session_key, reason="Unfrozen by user")
+            with lock:
+                for b_info in agent_state.get("backends", {}).values():
+                    if isinstance(b_info, dict):
+                        b_info["cooldown_until"] = 0
+                for a_info in agent_state.get("accounts", {}).values():
+                    if isinstance(a_info, dict):
+                        a_info["cooldown_until"] = 0
+                save_agent_state()
+            send_whatsapp_message(
+                target_chat,
+                "🟢 *Cooldowns & Locks Cleared*\nAll AGY backend and account cooldowns have been reset to 0, and any stuck turn was terminated."
             )
             return
 
@@ -3013,7 +3044,37 @@ def check_and_notify_restart():
             except Exception:
                 pass
 
+def enforce_singleton_and_logging():
+    """Terminates any duplicate agy_bridge.py or supervisor.py processes and tees output to bridge_stdout.log."""
+    my_pid = os.getpid()
+    try:
+        ps_kill = (
+            f"Get-CimInstance Win32_Process | Where-Object {{ "
+            f"$_.Name -like 'python*' -and "
+            f"($_.CommandLine -like '*agy_bridge.py*' -or $_.CommandLine -like '*supervisor.py*') "
+            f"-and $_.ProcessId -ne {my_pid} }} | ForEach-Object {{ "
+            f"try {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }} catch {{}} }}"
+        )
+        subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", ps_kill],
+            capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=8
+        )
+        time.sleep(0.5)
+    except Exception:
+        pass
+
+    try:
+        stdout_log = os.path.join(BASE_DIR, "bridge_stdout.log")
+        stderr_log = os.path.join(BASE_DIR, "bridge_stderr.log")
+        sys.stdout = open(stdout_log, "a", encoding="utf-8", errors="replace", buffering=1)
+        sys.stderr = open(stderr_log, "a", encoding="utf-8", errors="replace", buffering=1)
+    except Exception:
+        pass
+
 def main():
+    enforce_singleton_and_logging()
     sync_gemini_md()
     refresh_my_accounts()
     load_sessions()
