@@ -15,6 +15,29 @@ try:
 except Exception:
     hermes_backend = None
 
+try:
+    import ssh_backend
+except Exception as _ssh_err:
+    print(f"[Bridge] Warning importing ssh_backend: {_ssh_err}", flush=True)
+    ssh_backend = None
+
+try:
+    import warm_worker
+except Exception as _ww_err:
+    print(f"[Bridge] Warning importing warm_worker: {_ww_err}", flush=True)
+    warm_worker = None
+
+try:
+    import send_file as send_file_tool
+except Exception:
+    send_file_tool = None
+
+try:
+    import waharness_backend
+except Exception as _wah_err:
+    print(f"[Bridge] Warning importing waharness_backend: {_wah_err}", flush=True)
+    waharness_backend = None
+
 # ── Local Extensions Hook (Optional private handlers; ignored by git) ──
 try:
     import local_extensions
@@ -61,20 +84,23 @@ WAHA_URL = os.environ.get("WAHA_URL", "http://localhost:3001")
 WAHA_API_KEY = os.environ.get("WAHA_API_KEY", "YOUR_WAHA_API_KEY")
 AGY_DIR = os.environ.get("AGY_DIR", r"C:\Users\T450\Downloads\AGY-Portable-v1.6.0-All-Platforms")
 AGY_STREAMING_ENABLED = os.environ.get("AGY_STREAMING_ENABLED", "True").lower() == "true"
+AGY_WARM_WORKER_ENABLED = os.environ.get("AGY_WARM_WORKER_ENABLED", "True").lower() == "true"
+AGY_WARM_MAX_WORKERS = int(os.environ.get("AGY_WARM_MAX_WORKERS", "2"))
+AGY_WARM_IDLE_TTL_SECONDS = int(os.environ.get("AGY_WARM_IDLE_TTL_SECONDS", "900"))
 AGY_INACTIVITY_TIMEOUT_SECONDS = int(os.environ.get("AGY_INACTIVITY_TIMEOUT_SECONDS", "600"))
 AGY_MAX_PROMPT_TIMEOUT_SECONDS = int(os.environ.get("AGY_MAX_PROMPT_TIMEOUT_SECONDS", "1800"))
 AGY_TOOL_TIMEOUT_SECONDS = int(os.environ.get("AGY_TOOL_TIMEOUT_SECONDS", "1800"))
 AGY_NOTIFY_TOOL_CALLS = os.environ.get("AGY_NOTIFY_TOOL_CALLS", "True").lower() == "true"
 
-# ── Multi-agent routing (AGY primary, Hermes/DeepSeek fallback) ──
+# ── Multi-agent routing (AGY primary, Hermes/DeepSeek fallback, SSH terminal) ──
 DEFAULT_AGENT = os.environ.get("DEFAULT_AGENT", "agy").strip().lower() or "agy"
-# Agent backends available to /switchagent (cycles in this order).
+# Agent backends available to /switchagent (cycles in this order; ssh is owner-only).
 # To add a new harness later:
 #   1. Create <name>_backend.py with available() / run() / stop()
 #   2. Add its id to AGENT_CYCLE
 #   3. Add a dispatch branch in process_message (see HARNESS ARCHITECTURE note)
 #   4. Extend /switchagent, /model and /status validation
-AGENT_CYCLE = ["agy", "hermes"]
+AGENT_CYCLE = ["agy", "hermes", "ssh"]
 AGENT_STATE_FILE = os.path.join(BASE_DIR, "agent_state.json")
 AGY_COOLDOWN_DEFAULT_HOURS = int(os.environ.get("AGY_COOLDOWN_DEFAULT_HOURS", "24"))
 HERMES_COOLDOWN_DEFAULT_MINUTES = int(os.environ.get("HERMES_COOLDOWN_DEFAULT_MINUTES", "30"))
@@ -118,13 +144,16 @@ SESSIONS_FILE = os.path.join(BASE_DIR, "authorized_sessions.json")
 DOWNLOADS_DIR = os.path.join(BASE_DIR, "media", "downloads")
 MODELS_CACHE_TTL = 3600  # 1 hour
 DEFAULT_MODEL = "claude-sonnet-5-5-low"
-# Reasoning effort for AGY turns. "low" keeps chat snappy (default effort made
-# the model "think" ~200 tokens even for "hey", costing 20-90s). Set AGY_EFFORT
-# in .env to medium/high if a task needs deeper reasoning.
-AGY_EFFORT = os.environ.get("AGY_EFFORT", "low")
+# Note: AGY v1.6+ bakes effort levels directly into model IDs (-low/-medium/-high/-xhigh).
+# Deprecated --effort flag is intentionally omitted for AGY calls.
 
 # Bot signature prefixes to immediately discard from incoming webhooks
-BOT_PREFIXES = ("🤖", "🔒", "🔓", "🟢", "⚠️", "🧹", "📋", "⏳", "⚙️", "🔄", "🔁")
+BOT_PREFIXES = (
+    "🤖", "🔒", "🔓", "🟢", "⚠️", "🧹", "📋", "⏳", "⚙️", "🔄", "🔁",
+    "💻", "🛑", "↪️", "💡", "ℹ️",
+    "!WAH_STREAM:", "!WAH_TOOL_REQ:", "!WAH_DONE:",
+    "!CLI_STREAM:", "!CLI_TOOL_REQ:", "!CLI_DONE:",
+)
 
 # Self-account identifiers (loaded from .env + auto-populated via WAHA /api/sessions/default)
 MY_ACCOUNTS = {
@@ -162,7 +191,9 @@ class ActiveTurn:
         self.session_key = session_key
         self.target_chat = target_chat
         self.prompt_text = prompt_text
+        self.start_time = time.time()
         self.proc = None
+        self.abort_callback = None
         self.typing_indicator = None
         self.is_interrupted = threading.Event()
         self.is_completed = threading.Event()
@@ -176,6 +207,11 @@ class ActiveTurn:
             if self.typing_indicator:
                 try:
                     self.typing_indicator.stop()
+                except Exception:
+                    pass
+            if self.abort_callback:
+                try:
+                    self.abort_callback()
                 except Exception:
                     pass
             if self.proc and self.proc.pid:
@@ -422,21 +458,129 @@ def set_accounts_auto(enabled):
 
 
 def parse_reset_seconds(text):
-    m = re.search(r"resets?\s+in\s+(\d+)\s*h\s*(\d+)\s*m", str(text), re.IGNORECASE)
+    """Parse quota reset duration ONLY when explicit reset/retry wording is present."""
+    s = str(text or "")
+    m = re.search(r"(?:resets?|try\s+again|retry|available)\s+in\s+(\d+)\s*h\s*(\d+)\s*m", s, re.IGNORECASE)
     if m:
         return int(m.group(1)) * 3600 + int(m.group(2)) * 60
-    m = re.search(r"(\d+)\s*(?:h|hr|hour)s?", str(text), re.IGNORECASE)
+    m = re.search(r"(?:resets?|try\s+again|retry|available)\s+in\s+(\d+)\s*(?:h|hr|hour)s?", s, re.IGNORECASE)
     if m:
         return int(m.group(1)) * 3600
-    m = re.search(r"(\d+)\s*(?:m|min|minute)s?", str(text), re.IGNORECASE)
+    m = re.search(r"(?:resets?|try\s+again|retry|available)\s+in\s+(\d+)\s*(?:m|min|minute)s?", s, re.IGNORECASE)
     if m:
         return int(m.group(1)) * 60
     return None
 
 
-def agy_quota_hit(reply_text):
-    blob = " ".join([str(reply_text or "")] + list(last_agy_stderr[-8:]))
-    return bool(re.search(r"RESOURCE_EXHAUSTED|Individual quota reached|429", blob, re.IGNORECASE))
+def agy_quota_hit(reply_text, is_error=False):
+    """Return True ONLY when an actual CLI error / stderr indicates quota exhaustion.
+    Never trigger on normal successful assistant text that happens to mention numbers."""
+    txt = str(reply_text or "").strip()
+    looks_like_cli_error = is_error or txt.startswith("⚠️ Error") or txt.startswith("AGY Error:")
+    err_candidate = txt if looks_like_cli_error else ""
+    if warm_worker is not None:
+        return warm_worker.is_real_quota_error(err_candidate, last_agy_stderr)
+    blob = " ".join([err_candidate] + list(last_agy_stderr[-8:])).strip()
+    if not blob:
+        return False
+    return bool(re.search(r"RESOURCE_EXHAUSTED|Individual quota reached|quota\s+exceeded|rateLimitExceeded|\bHTTP\s*429\b", blob, re.IGNORECASE))
+
+
+# Instantiate persistent warm AGY worker pool (eliminates 2-3.5s cold start per turn)
+warm_pool = None
+if warm_worker is not None and AGY_WARM_WORKER_ENABLED and os.path.exists(AGY_EXE):
+    warm_pool = warm_worker.WarmWorkerPool(
+        agy_exe=AGY_EXE,
+        base_dir=BASE_DIR,
+        env_fn=get_agy_env,
+        max_workers=AGY_WARM_MAX_WORKERS,
+        idle_ttl_seconds=AGY_WARM_IDLE_TTL_SECONDS,
+    )
+
+
+def evict_warm_worker(session_key, reason=""):
+    if warm_pool is not None:
+        try:
+            warm_pool.evict(session_key, reason=reason)
+        except Exception:
+            pass
+
+
+def evict_all_warm_workers(reason=""):
+    if warm_pool is not None:
+        try:
+            warm_pool.evict_all(reason=reason)
+        except Exception:
+            pass
+
+
+def _current_account_profile_name():
+    if not AGY_ACCOUNTS_ENABLED:
+        return ""
+    try:
+        cur, _ = agy_accounts.current_account()
+        return (cur or {}).get("profile") or (cur or {}).get("email") or ""
+    except Exception:
+        return ""
+
+
+def _gemini_md_mtime():
+    try:
+        return os.path.getmtime(GEMINI_MD_PATH) if os.path.exists(GEMINI_MD_PATH) else 0.0
+    except Exception:
+        return 0.0
+
+
+def _bind_init_conversation(session_key, init_cid):
+    if not init_cid or not session_key:
+        return
+    with lock:
+        curr = user_conversations.get(session_key)
+        if not curr:
+            user_conversations[session_key] = {
+                "id": init_cid,
+                "source": "agy",
+                "title": "Active Session",
+            }
+            save_sessions()
+        elif curr.get("id") != init_cid:
+            curr["id"] = init_cid
+            save_sessions()
+
+
+def prewarm_session_worker(session_key):
+    """Pre-warm AGY worker in background for an AGY-pinned session."""
+    if warm_pool is None or not AGY_STREAMING_ENABLED:
+        return
+    agent_name, _ = resolve_agent(session_key)
+    if agent_name != "agy":
+        return
+    sync_gemini_md()
+    with lock:
+        model = user_models.get(session_key, DEFAULT_MODEL)
+        bound_conv = user_conversations.get(session_key)
+        conv_id = bound_conv.get("id") if bound_conv else None
+        cont = chat_history.get(session_key, False)
+    if conv_id:
+        try:
+            ensure_conversation_available(conv_id, source=(bound_conv or {}).get("source", "agy"))
+        except Exception:
+            pass
+    warm_pool.prewarm_async(
+        session_key=session_key,
+        model=model,
+        conversation_id=conv_id,
+        continue_session=cont,
+        account_profile=_current_account_profile_name(),
+        gemini_mtime=_gemini_md_mtime(),
+        on_init=lambda cid, sk=session_key: _bind_init_conversation(sk, cid),
+    )
+
+
+def ssh_available():
+    if ssh_backend is None:
+        return False, "ssh backend module missing"
+    return ssh_backend.available()
 
 
 def hermes_available():
@@ -669,6 +813,7 @@ def switch_to_conversation(target_chat, session_key, matched):
             save_agent_state()
         switched_agent_note = "\n*(Also switched active agent to AGY)*"
 
+    evict_warm_worker(session_key, reason="conversation switched")
     with lock:
         user_conversations[session_key] = {
             "id": conv_id,
@@ -798,6 +943,7 @@ def handle_conversation_command(target_chat, session_key, raw_text):
 
     if arg.lower() in ["new", "clear", "reset"]:
         interrupt_active_turn(session_key, reason="Conversation unbound by user")
+        evict_warm_worker(session_key, reason="conversation unbound")
         with lock:
             user_conversations.pop(session_key, None)
             chat_history[session_key] = False
@@ -964,79 +1110,181 @@ def handle_conversation_command(target_chat, session_key, raw_text):
 # ══════════════════════════════════════════════════════════════════
 
 
-def resolve_agent(session_key):
-    """Return the active agent for this chat (manual selection, no auto)."""
+def allowed_agent_cycle(session_key, target_chat=None):
+    """External non-owner sessions NEVER get access to SSH mode."""
+    if is_owner_account(session_key, target_chat):
+        return list(AGENT_CYCLE)
+    return [a for a in AGENT_CYCLE if a != "ssh"]
+
+
+def resolve_agent(session_key, target_chat=None):
+    """Return the active agent for this chat (manual selection, owner-gated SSH)."""
+    allowed = allowed_agent_cycle(session_key, target_chat)
     chat = get_chat_agent(session_key)
     pinned = chat.get("pinned")
-    if pinned in AGENT_CYCLE:
+    if pinned in allowed:
         return pinned, "active"
-    return (DEFAULT_AGENT if DEFAULT_AGENT in AGENT_CYCLE else AGENT_CYCLE[0]), "active"
+    return (DEFAULT_AGENT if DEFAULT_AGENT in allowed else allowed[0]), "active"
 
 
-def _agent_status_lines(session_key):
-    agent, _mode = resolve_agent(session_key)
-    lines = [f"*Active agent:* {agent}", "Cycle: " + " -> ".join(AGENT_CYCLE)]
+def get_ssh_host(session_key):
+    chat = get_chat_agent(session_key)
+    return (chat.get("ssh_host") or "t450").strip()
+
+
+def get_ssh_cwd_map(session_key):
+    chat = get_chat_agent(session_key)
+    m = chat.get("ssh_cwd_by_host")
+    return dict(m) if isinstance(m, dict) else {}
+
+
+def get_ssh_cwd(session_key, host_id=None):
+    hid = (host_id or get_ssh_host(session_key)).strip()
+    cwd_map = get_ssh_cwd_map(session_key)
+    if hid in cwd_map and cwd_map[hid]:
+        return cwd_map[hid]
+    if ssh_backend is not None:
+        spec = ssh_backend.resolve_host_spec(hid)
+        return spec.get("default_cwd") or ""
+    return BASE_DIR if hid.lower() == "t450" else ""
+
+
+def set_ssh_host(session_key, host_id):
+    with lock:
+        chat = agent_state["chats"].setdefault(session_key, {})
+        chat["ssh_host"] = host_id.strip()
+        save_agent_state()
+
+
+def set_ssh_cwd(session_key, host_id, new_cwd):
+    if not new_cwd:
+        return
+    with lock:
+        chat = agent_state["chats"].setdefault(session_key, {})
+        m = chat.setdefault("ssh_cwd_by_host", {})
+        m[host_id.strip()] = new_cwd
+        save_agent_state()
+
+
+def reset_ssh_cwd(session_key, host_id=None):
+    hid = (host_id or get_ssh_host(session_key)).strip()
+    with lock:
+        chat = agent_state["chats"].setdefault(session_key, {})
+        m = chat.setdefault("ssh_cwd_by_host", {})
+        m.pop(hid, None)
+        save_agent_state()
+
+
+def _agent_label(agent_name, session_key=None):
+    if agent_name == "agy":
+        return "AGY"
+    if agent_name == "hermes":
+        return "Hermes (DeepSeek)"
+    if agent_name == "ssh":
+        h = get_ssh_host(session_key) if session_key else "t450"
+        c = (get_ssh_cwd(session_key, h) if session_key else "") or "~"
+        return f"SSH [{h} · {c}]"
+    return agent_name
+
+
+def _agent_status_lines(session_key, target_chat=None):
+    allowed = allowed_agent_cycle(session_key, target_chat)
+    agent, _mode = resolve_agent(session_key, target_chat)
+    lines = [f"Active agent: {agent}", "Cycle: " + " -> ".join(allowed)]
     if backend_on_cooldown("agy"):
         cd = agent_state["backends"].get("agy", {}).get("cooldown_until", 0)
         lines.append("AGY: cooling down until " + time.strftime("%Y-%m-%d %H:%M", time.localtime(cd)))
     else:
-        lines.append("AGY: OK")
+        wstat = warm_pool.status_for(session_key) if warm_pool is not None else {"warm": False}
+        w_tag = f" (warm PID {wstat['pid']}, {wstat['turns']} turns)" if wstat.get("warm") else " (ready)"
+        lines.append("AGY: OK" + w_tag)
     ok, why = hermes_available()
     lines.append("Hermes: " + ("OK" if ok else why))
+    if "ssh" in allowed:
+        sok, swhy = ssh_available()
+        h = get_ssh_host(session_key)
+        c = get_ssh_cwd(session_key, h) or "~"
+        lines.append(f"SSH: {'OK' if sok else swhy} (host={h}, cwd={c})")
     return lines
 
 
 def switch_agent(session_key, target_chat, arg):
     """No argument cycles to the next agent; an explicit arg selects one."""
+    allowed = allowed_agent_cycle(session_key, target_chat)
     arg = (arg or "").strip().lower()
     if arg == "":
-        current, _mode = resolve_agent(session_key)
+        current, _mode = resolve_agent(session_key, target_chat)
         try:
-            idx = AGENT_CYCLE.index(current)
+            idx = allowed.index(current)
         except ValueError:
             idx = -1
-        next_agent = AGENT_CYCLE[(idx + 1) % len(AGENT_CYCLE)]
+        next_agent = allowed[(idx + 1) % len(allowed)]
         if next_agent == "hermes":
             ok, why = hermes_available()
             if not ok:
-                send_whatsapp_message(target_chat, f"⚠️ Cannot switch to Hermes: {why}")
+                # If Hermes is unavailable during cycle and another agent exists, skip or warn
+                if len(allowed) > 2:
+                    idx2 = allowed.index(next_agent)
+                    next_agent = allowed[(idx2 + 1) % len(allowed)]
+                else:
+                    send_whatsapp_message(target_chat, f"⚠️ Cannot switch to Hermes: {why}")
+                    return
+        if next_agent == "ssh":
+            sok, swhy = ssh_available()
+            if not sok:
+                send_whatsapp_message(target_chat, f"⚠️ Cannot switch to SSH: {swhy}")
                 return
         with lock:
             agent_state["chats"].setdefault(session_key, {})["pinned"] = next_agent
             save_agent_state()
-        label = "AGY" if next_agent == "agy" else "Hermes (DeepSeek)"
+        if next_agent == "agy":
+            prewarm_session_worker(session_key)
+        label = _agent_label(next_agent, session_key)
+        extra = ""
+        if next_agent == "ssh":
+            extra = "\nComandos útiles: /host t450|t470|mac, /grab <archivo>, /btw <pregunta>, /clear (reset cwd)."
         send_whatsapp_message(
             target_chat,
-            f"🔄 Switched to *{label}*.\nNext message uses {label}. Send /switchagent again to cycle back.",
+            f"🔄 Modo cambiado a {label}.\nTu siguiente mensaje usará {label}. Envía /switchagent para ciclar.{extra}",
         )
         return
     if arg == "status":
-        send_whatsapp_message(target_chat, "🔄 *Agent Status*\n" + "\n".join(_agent_status_lines(session_key)))
+        send_whatsapp_message(target_chat, "🔄 Estado de Agentes\n" + "\n".join(_agent_status_lines(session_key, target_chat)))
         return
     if arg == "auto":
+        opts = "|".join(allowed)
         send_whatsapp_message(
             target_chat,
-            "🔄 Auto mode was removed. Use /switchagent to cycle agents, or /switchagent agy|hermes.",
+            f"🔄 El modo automático fue retirado. Usa /switchagent para ciclar o /switchagent {opts}.",
         )
         return
-    if arg not in AGENT_CYCLE:
-        send_whatsapp_message(
-            target_chat,
-            "🔄 Usage:\n/switchagent - cycle to the next agent\n/switchagent agy\n/switchagent hermes\n/switchagent status",
-        )
+    if arg == "ssh" and "ssh" not in allowed:
+        send_whatsapp_message(target_chat, "🛑 El modo SSH está restringido exclusivamente al propietario.")
+        return
+    if arg not in allowed:
+        usage_lines = ["🔄 Uso:", "/switchagent - ciclar al siguiente modo"] + [f"/switchagent {a}" for a in allowed] + ["/switchagent status"]
+        send_whatsapp_message(target_chat, "\n".join(usage_lines))
         return
     if arg == "hermes":
         ok, why = hermes_available()
         if not ok:
-            send_whatsapp_message(target_chat, f"⚠️ Hermes is not available: {why}")
+            send_whatsapp_message(target_chat, f"⚠️ Hermes no disponible: {why}")
+            return
+    if arg == "ssh":
+        sok, swhy = ssh_available()
+        if not sok:
+            send_whatsapp_message(target_chat, f"⚠️ SSH no disponible: {swhy}")
             return
     with lock:
         agent_state["chats"].setdefault(session_key, {})["pinned"] = arg
         save_agent_state()
-    label = "AGY" if arg == "agy" else "Hermes (DeepSeek)"
+    if arg == "agy":
+        prewarm_session_worker(session_key)
+    label = _agent_label(arg, session_key)
+    extra = "\nComandos útiles: /host t450|t470|mac, /grab <archivo>, /btw <pregunta>, /clear." if arg == "ssh" else ""
     send_whatsapp_message(
         target_chat,
-        f"🔄 Switched this chat to *{label}*.\nNext message uses {label}. Send /switchagent to cycle.",
+        f"🔄 Este chat cambió a {label}.\nTu siguiente mensaje usará {label}. Envía /switchagent para ciclar.{extra}",
     )
 
 
@@ -1273,9 +1521,147 @@ def stop_hermes(chat_key, generation):
             pass
 
 
+def stop_ssh(chat_key, generation=1):
+    if ssh_backend is not None:
+        try:
+            ssh_backend.stop(chat_key, generation)
+        except Exception:
+            pass
+
+
+def _deliver_whatsapp_file(target_chat, file_path, caption=""):
+    if not file_path or not os.path.isfile(file_path):
+        return False
+    safe_caption = caption if caption.startswith(BOT_PREFIXES) else f"💻 {caption}".strip()
+    if send_file_tool is not None and hasattr(send_file_tool, "send_file"):
+        try:
+            return bool(send_file_tool.send_file(file_path, safe_caption, chat_id=target_chat))
+        except Exception as e:
+            print(f"[Bridge] send_file module error: {e}", flush=True)
+    try:
+        r = subprocess.run(
+            [sys.executable, os.path.join(BASE_DIR, "send_file.py"), file_path, safe_caption, "--chat-id", target_chat],
+            capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=45,
+        )
+        return r.returncode == 0
+    except Exception as e:
+        print(f"[Bridge] send_file subprocess error: {e}", flush=True)
+        return False
+
+
+def handle_host_command(target_chat, session_key, arg):
+    if not is_owner_account(session_key, target_chat):
+        send_whatsapp_message(target_chat, "🛑 El comando /host está restringido al propietario.")
+        return
+    if ssh_backend is None:
+        send_whatsapp_message(target_chat, "⚠️ Módulo ssh_backend no disponible.")
+        return
+    clean_arg = (arg or "").strip()
+    if not clean_arg:
+        menu = ssh_backend.format_hosts_menu(get_ssh_host(session_key), get_ssh_cwd_map(session_key))
+        send_whatsapp_message(target_chat, menu)
+        return
+    spec = ssh_backend.resolve_host_spec(clean_arg)
+    hid = spec["id"]
+    set_ssh_host(session_key, hid)
+    cur_cwd = get_ssh_cwd(session_key, hid) or spec.get("default_cwd") or "~"
+    send_whatsapp_message(
+        target_chat,
+        f"💻 Destino SSH cambiado a: {hid} ({spec['label']})\nDirectorio activo: {cur_cwd}",
+    )
+
+
+def handle_grab_command(target_chat, session_key, arg):
+    if not is_owner_account(session_key, target_chat):
+        send_whatsapp_message(target_chat, "🛑 El comando /grab está restringido al propietario.")
+        return
+    if ssh_backend is None:
+        send_whatsapp_message(target_chat, "⚠️ Módulo ssh_backend no disponible.")
+        return
+    host_id = get_ssh_host(session_key)
+    cur_cwd = get_ssh_cwd(session_key, host_id)
+    typing_indicator = ContinuousTyping(target_chat)
+    typing_indicator.start()
+    try:
+        local_p, err = ssh_backend.grab_file(arg, host_id, cur_cwd)
+        if err or not local_p:
+            send_whatsapp_message(target_chat, f"⚠️ Error en /grab [{host_id}]: {err or 'archivo no encontrado'}")
+            return
+        ok = _deliver_whatsapp_file(target_chat, local_p, f"💻 [{host_id}] {os.path.basename(local_p)}")
+        if not ok:
+            send_whatsapp_message(target_chat, f"⚠️ No se pudo enviar por WAHA el archivo: {local_p}")
+    finally:
+        typing_indicator.stop()
+
+
+def run_ssh_turn(prompt, target_chat, session_key, generation=1, host_override=None, media_paths=None, turn=None):
+    """Execute one command in SSH mode (owner-only) and deliver result + any spillover log."""
+    if ssh_backend is None:
+        send_whatsapp_message(target_chat, "⚠️ Backend SSH no disponible.")
+        return None
+    if not is_owner_account(session_key, target_chat):
+        send_whatsapp_message(target_chat, "🛑 El modo SSH es exclusivo del propietario.")
+        return None
+
+    host_id = (host_override or get_ssh_host(session_key)).strip()
+    cur_cwd = get_ssh_cwd(session_key, host_id)
+
+    if turn is not None:
+        turn.abort_callback = lambda sk=session_key: stop_ssh(sk, generation)
+
+    def _on_ssh_event(ev):
+        if ev.get("type") == "stream" and ev.get("text"):
+            send_whatsapp_message(target_chat, ev["text"])
+
+    res = ssh_backend.run(
+        prompt=prompt,
+        chat_key=session_key,
+        generation=generation,
+        host=host_id,
+        cwd=cur_cwd,
+        is_owner=True,
+        media_paths=media_paths,
+        on_event=_on_ssh_event,
+    )
+    if not host_override and res.get("cwd"):
+        set_ssh_cwd(session_key, res.get("host") or host_id, res["cwd"])
+
+    if turn and turn.is_interrupted.is_set():
+        return "⚠️ Interrupted"
+
+    reply_text = res.get("text") or f"💻 [{host_id}] {res.get('error') or '(sin respuesta)'}"
+    send_whatsapp_message(target_chat, reply_text)
+
+    if res.get("log_file") and os.path.isfile(res["log_file"]):
+        _deliver_whatsapp_file(
+            target_chat,
+            res["log_file"],
+            f"💻 [{host_id}] Salida completa ({os.path.basename(res['log_file'])})",
+        )
+    return reply_text
+
+
+def _pick_fast_agy_model():
+    """Choose a fast live AGY model dynamically (for /btw side-queries)."""
+    models = fetch_dynamic_models()
+    model_ids = [m_id for m_id, _ in models]
+    for preferred in ("gemini-4-hydrogen-low", "gemini-4-carbon-low", "gemini-4-neon-low"):
+        if preferred in model_ids:
+            return preferred
+    for m_id in model_ids:
+        if m_id.endswith("-low"):
+            return m_id
+    return model_ids[0] if model_ids else DEFAULT_MODEL
+
+
 def _run_agy_turn(prompt, target_chat, session_key, model, continue_session, turn, typing_indicator):
-    """Run one AGY turn (streaming or batch). Returns the reply text."""
+    """Run one AGY turn via WarmWorkerPool (with automatic cold fallback). Returns reply text."""
     last_agy_stderr.clear()
+    if turn is not None:
+        turn.last_agy_meta = {"is_quota": False, "is_safety": False, "is_model_dns": False, "is_error": False}
+
     with lock:
         bound_conv = user_conversations.get(session_key)
         conv_id = bound_conv.get("id") if bound_conv else None
@@ -1284,11 +1670,108 @@ def _run_agy_turn(prompt, target_chat, session_key, model, continue_session, tur
     if conv_id:
         ensure_conversation_available(conv_id, source=source)
 
+    # Primary path: Warm Persistent AGY Worker Pool
+    if AGY_STREAMING_ENABLED and warm_pool is not None:
+        sync_gemini_md()
+
+        def _on_stderr(line):
+            last_agy_stderr.append(line)
+            if len(last_agy_stderr) > 40:
+                last_agy_stderr.pop(0)
+
+        def _on_chunk(chunk):
+            send_whatsapp_message(target_chat, f"🤖 AGY:\n{chunk}")
+
+        def _on_tool(t_name, raw_hint):
+            param_hint = f" ({raw_hint})" if raw_hint else ""
+            send_tool_note(target_chat, f"Ejecutando: {t_name}{param_hint}")
+
+        outcome = warm_pool.run_turn(
+            prompt=prompt,
+            session_key=session_key,
+            model=model,
+            conversation_id=conv_id,
+            continue_session=continue_session,
+            account_profile=_current_account_profile_name(),
+            gemini_mtime=_gemini_md_mtime(),
+            turn=turn,
+            inactivity_timeout=AGY_INACTIVITY_TIMEOUT_SECONDS,
+            tool_timeout=AGY_TOOL_TIMEOUT_SECONDS,
+            max_timeout=AGY_MAX_PROMPT_TIMEOUT_SECONDS,
+            notify_tools=AGY_NOTIFY_TOOL_CALLS,
+            on_init=lambda cid, sk=session_key: _bind_init_conversation(sk, cid),
+            on_chunk=_on_chunk,
+            on_tool=_on_tool,
+            flush_tools=lambda tc=target_chat: flush_tool_note(tc),
+            on_stderr=_on_stderr,
+        )
+
+        if outcome.get("interrupted") or (turn and turn.is_interrupted.is_set()):
+            return "⚠️ Interrupted by new prompt"
+
+        if outcome.get("timeout_notice"):
+            send_whatsapp_message(target_chat, outcome["timeout_notice"])
+            if turn is not None:
+                turn.last_agy_meta["is_error"] = True
+            return outcome.get("reply")
+
+        if outcome.get("is_safety"):
+            safety_msg = (
+                "⚠️ Bloqueo de Filtro de Seguridad (Gemini)\n\n"
+                "Esta petición fue bloqueada por los filtros de contenido de Gemini.\n"
+                "- Reformula la pregunta en términos técnicos, o\n"
+                "- Usa /model claude-sonnet-5-5-high o /switchagent para cambiar a Claude o Hermes."
+            )
+            send_whatsapp_message(target_chat, safety_msg)
+            if turn is not None:
+                turn.last_agy_meta.update({"is_safety": True, "is_error": True})
+            return "⚠️ Blocked by Gemini safety filters"
+
+        if outcome.get("is_quota"):
+            if turn is not None:
+                turn.last_agy_meta.update({"is_quota": True, "is_error": True})
+            return outcome.get("error") or outcome.get("reply") or "⚠️ Quota error"
+
+        if outcome.get("is_model_dns"):
+            dns_msg = (
+                f"⚠️ AGY no pudo validar el modelo '{model}' contra el servidor.\n"
+                "Esto suele ocurrir por un corte temporal de red/DNS o un modelo retirado.\n"
+                "Intenta de nuevo en unos segundos o envía /model refresh."
+            )
+            send_whatsapp_message(target_chat, dns_msg)
+            if turn is not None:
+                turn.last_agy_meta.update({"is_model_dns": True, "is_error": True})
+            return outcome.get("reply")
+
+        if outcome.get("ok"):
+            if outcome.get("empty_notice"):
+                send_whatsapp_message(target_chat, "🤖 AGY terminó la ejecución sin generar salida de texto.")
+            return outcome.get("reply") or "OK"
+
+        # If warm worker hit an unexpected pipe/init failure before output, fall back transparently to cold stream!
+        if outcome.get("fallback_needed"):
+            print(f"[Bridge] Warm worker fallback triggered for [{session_key}]: {outcome.get('error')}", flush=True)
+        else:
+            err_msg = outcome.get("reply") or f"⚠️ Error en AGY: {outcome.get('error')}"
+            send_whatsapp_message(target_chat, err_msg)
+            if turn is not None:
+                turn.last_agy_meta["is_error"] = True
+            return err_msg
+
+    # Cold fallback path
     if AGY_STREAMING_ENABLED:
-        return stream_agy_prompt(prompt, target_chat, model=model, continue_session=continue_session, turn=turn, conversation_id=conv_id, session_key=session_key)
+        reply = stream_agy_prompt(prompt, target_chat, model=model, continue_session=continue_session, turn=turn, conversation_id=conv_id, session_key=session_key)
+        if turn is not None and str(reply or "").startswith("⚠️"):
+            turn.last_agy_meta["is_error"] = True
+            turn.last_agy_meta["is_quota"] = agy_quota_hit(reply, is_error=True)
+        return reply
+
     reply = run_agy_prompt(prompt, model=model, continue_session=continue_session, turn=turn, conversation_id=conv_id)
     if not turn.is_interrupted.is_set():
         send_whatsapp_message(target_chat, f"🤖 AGY:\n{reply}")
+    if turn is not None and (str(reply or "").startswith("⚠️") or str(reply or "").startswith("AGY Error:")):
+        turn.last_agy_meta["is_error"] = True
+        turn.last_agy_meta["is_quota"] = agy_quota_hit(reply, is_error=True)
     return reply
 
 
@@ -1298,7 +1781,7 @@ def run_btw_query(target_chat, session_key, question):
     typing_indicator = ContinuousTyping(target_chat)
     typing_indicator.start()
     try:
-        agent_name, _mode = resolve_agent(session_key)
+        agent_name, _mode = resolve_agent(session_key, target_chat)
         # Check if an active turn is currently running
         with lock:
             active_turn = active_turns.get(session_key)
@@ -1307,26 +1790,29 @@ def run_btw_query(target_chat, session_key, question):
         # If question is just a status check or '?'
         q_clean = question.strip()
         if not q_clean or q_clean in ("?", "¿?", "status", "alive", "vivo"):
-            status_text = "🟢 *Turno en progreso:*" if is_busy else "⚪ *No hay turnos activos:*"
+            status_text = "🟢 Turno en progreso:" if is_busy else "⚪ No hay turnos activos:"
             if is_busy:
                 elapsed = int(time.time() - getattr(active_turn, "start_time", time.time()))
-                msg = f"💡 [btw] {status_text}\nEl agente está ejecutando herramientas activamente ({elapsed}s transcurridos). Tu tarea principal no ha sido interrumpida."
+                msg = f"💡 [btw] {status_text}\nEl agente está ejecutando activamente ({elapsed}s transcurridos). Tu tarea principal no ha sido interrumpida."
             else:
-                msg = f"💡 [btw] {status_text}\nEl sistema está listo para recibir nuevos prompts o tareas."
+                msg = f"💡 [btw] {status_text}\nEl sistema está listo ({agent_name})."
             send_whatsapp_message(target_chat, msg)
             return
 
         # Execute lightweight single-shot prompt without --continue or bound conversation ID
-        if agent_name == "agy":
-            # Use quick flash model for /btw to keep it fast
+        if agent_name in ("agy", "ssh"):
+            fast_model = _pick_fast_agy_model()
             btw_prompt = (
-                f"You are answering a quick side-question asked by the user via /btw while another task may be running. "
-                f"Answer concisely in plain text:\n\n{q_clean}"
+                "You are answering a quick side-question asked by the user via /btw while another task or SSH session may be active. "
+                f"Answer concisely in plain text (no markdown):\n\n{q_clean}"
             )
-            # Run without continue_session so it doesn't touch the main thread
-            reply = run_agy_prompt(btw_prompt, model="gemini-3.8-flash-low", continue_session=False, turn=None, conversation_id=None)
+            reply = run_agy_prompt(btw_prompt, model=fast_model, continue_session=False, turn=None, conversation_id=None)
             clean_reply = (reply or "").strip()
-            if not clean_reply or clean_reply.startswith("⚠️"):
+            if not clean_reply or clean_reply.startswith("⚠️") or clean_reply.startswith("AGY Error:"):
+                if hermes_backend is not None and hermes_available()[0]:
+                    res = hermes_backend.run(q_clean, f"btw_{session_key}", 1, model="deepseek-flash", reasoning="none")
+                    clean_reply = (res.get("text") or "").strip()
+            if not clean_reply:
                 clean_reply = "No se pudo obtener respuesta inmediata para la consulta lateral."
             send_whatsapp_message(target_chat, f"💡 [btw]:\n{clean_reply}")
         else:
@@ -1523,6 +2009,7 @@ def session_inactivity_watchdog():
 
             for s_key in expired_sessions:
                 print(f"[Bridge] Session expired due to inactivity for {s_key}", flush=True)
+                evict_warm_worker(s_key, reason="session expired")
                 target = get_target_chat_for_session(s_key)
                 if target:
                     msg = (
@@ -1717,8 +2204,6 @@ def run_agy_prompt(prompt, model=None, continue_session=False, turn=None, conver
 
         if model:
             cmd.extend(["--model", model])
-        if AGY_EFFORT:
-            cmd.extend(["--effort", AGY_EFFORT])
         if conversation_id:
             cmd.extend(["--conversation", conversation_id])
         elif continue_session:
@@ -1816,8 +2301,6 @@ def stream_agy_prompt(prompt, target_chat, model=None, continue_session=False, t
 
     if model:
         cmd.extend(["--model", model])
-    if AGY_EFFORT:
-        cmd.extend(["--effort", AGY_EFFORT])
     if conversation_id:
         cmd.extend(["--conversation", conversation_id])
     elif continue_session:
@@ -2150,7 +2633,8 @@ def handle_tunnel_restart(target_chat):
     except Exception as e:
         print(f"[Bridge] Warning writing restart marker: {e}", flush=True)
 
-    # Kill any active agy.exe processes immediately to unhang CLI
+    # Evict warm pool workers cleanly before killing any stray agy.exe processes
+    evict_all_warm_workers(reason="tunnel restart")
     try:
         subprocess.run(
             ["taskkill", "/F", "/IM", "agy.exe", "/T"],
@@ -2247,6 +2731,8 @@ def _handle_account_command(target_chat, session_key, body_clean):
         if rc != 0:
             send_whatsapp_message(target_chat, f"⚠️ {out or 'No se pudo cambiar de cuenta.'}")
             return
+        evict_all_warm_workers(reason=f"account switched to {arg}")
+        prewarm_session_worker(session_key)
         send_whatsapp_message(target_chat, f"🔄 *Cuenta activa:* {out}")
         return
 
@@ -2310,9 +2796,12 @@ def get_help_message():
         "• `/conversation-other` - View & resume Desktop/IDE conversations\n"
         "• `/conversation new` - Unbind & start fresh conversation\n"
         "• `/conversation info` - Inspect active conversation details\n"
-        "• `/switchagent` - Cycle to the next agent (agy <-> hermes)\n"
-        "• `/switchagent agy|hermes` - Select an agent\n"
-        "• `/switchagent status` - Show current agent & health\n"
+        "• `/switchagent` - Cycle to the next agent (agy -> hermes -> ssh)\n"
+        "• `/switchagent agy|hermes|ssh` - Select an agent directly (ssh is owner-only)\n"
+        "• `/switchagent status` - Show current agent, warm PID & health\n"
+        "• `/host [t450|t470|mac|user@ip]` - View or switch SSH target machine (owner)\n"
+        "• `/grab <path>` - Download a file from the active SSH host to WhatsApp (owner)\n"
+        "• `/ssh [host] <cmd>` - Run a quick terminal command from any mode (owner)\n"
         "• `/accounts` - Listar cuentas de AGY guardadas (propietario)\n"
         "• `/account use <nombre>` - Cambiar la cuenta activa al instante\n"
         "• `/account save <nombre>` - Guardar el login actual como perfil\n"
@@ -2401,6 +2890,7 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
                 print(f"[Bridge] Session expired for {session_key} ({int(time_since)}s > {INACTIVITY_TIMEOUT_SECONDS}s)", flush=True)
                 active_sessions.pop(session_key, None)
                 save_sessions()
+                evict_warm_worker(session_key, reason="session expired inline")
 
     # If session was detected as expired on this incoming message
     if session_key != "self" and last_active is not None and not is_authenticated:
@@ -2429,9 +2919,11 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
         # Command: /stop, /cancel, /halt
         if body_clean.lower() in ["/stop", "/cancel", "/halt"]:
             interrupted = interrupt_active_turn(session_key, reason="Stopped by user command")
+            evict_warm_worker(session_key, reason="stopped by user")
             with lock:
                 gen = int(agent_state["chats"].setdefault(session_key, {}).get("generation", 1))
             stop_hermes(session_key, gen)
+            stop_ssh(session_key, gen)
             if interrupted:
                 send_whatsapp_message(target_chat, "🛑 *Tarea detenida por el usuario.*")
             else:
@@ -2441,6 +2933,7 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
         # Command: /lock or /logout
         if body_clean.lower() in ["/lock", "/logout", "/exit"]:
             interrupt_active_turn(session_key, reason="Locked by user")
+            evict_warm_worker(session_key, reason="locked by user")
             with lock:
                 session_locked[session_key] = True
                 active_sessions.pop(session_key, None)
@@ -2454,6 +2947,7 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
         # Command: /unfreeze or /resetcooldown
         if body_clean.lower() in ["/unfreeze", "/resetcooldown", "/cooldown"]:
             interrupt_active_turn(session_key, reason="Unfrozen by user")
+            evict_all_warm_workers(reason="unfrozen by user")
             with lock:
                 for b_info in agent_state.get("backends", {}).values():
                     if isinstance(b_info, dict):
@@ -2471,6 +2965,17 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
         # Command: /clear or /reset
         if body_clean.lower() in ["/clear", "/reset", "/new"]:
             interrupt_active_turn(session_key, reason="Cleared by user")
+            evict_warm_worker(session_key, reason="cleared by user")
+            agent_name, _mode = resolve_agent(session_key, target_chat)
+            if agent_name == "ssh":
+                reset_ssh_cwd(session_key)
+                h = get_ssh_host(session_key)
+                c = get_ssh_cwd(session_key, h) or "~"
+                send_whatsapp_message(
+                    target_chat,
+                    f"🧹 Directorio SSH reiniciado en {h}: {c}",
+                )
+                return
             with lock:
                 chat_history[session_key] = False
                 user_conversations.pop(session_key, None)
@@ -2479,7 +2984,6 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
                 chat["generation"] = int(chat.get("generation", 1)) + 1
                 save_sessions()
                 save_agent_state()
-            agent_name, _mode = resolve_agent(session_key)
             label = "AGY" if agent_name == "agy" else "Hermes"
             send_whatsapp_message(
                 target_chat,
@@ -2528,16 +3032,58 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
             _handle_account_command(target_chat, session_key, body_clean)
             return
 
+        # Command: /host, /hosts (SSH target selector, owner-only)
+        if body_clean.lower() in ["/host", "/hosts"] or body_clean.lower().startswith(("/host ", "/hosts ")):
+            h_arg = body_clean.split(maxsplit=1)[1].strip() if " " in body_clean else ""
+            handle_host_command(target_chat, session_key, h_arg)
+            return
+
+        # Command: /grab, /pull, /download (fetch file from active SSH host into WhatsApp, owner-only)
+        if body_clean.lower() in ["/grab", "/pull", "/download"] or body_clean.lower().startswith(("/grab ", "/pull ", "/download ")):
+            g_arg = body_clean.split(maxsplit=1)[1].strip() if " " in body_clean else ""
+            handle_grab_command(target_chat, session_key, g_arg)
+            return
+
+        # Command: /ssh [host] <cmd> (one-shot SSH execution without leaving AGY/Hermes, owner-only)
+        if body_clean.lower() == "/ssh" or body_clean.lower().startswith("/ssh "):
+            if not is_owner_account(session_key, target_chat):
+                send_whatsapp_message(target_chat, "🛑 El comando /ssh está restringido al propietario.")
+                return
+            ssh_rest = body_clean[4:].strip() if len(body_clean) > 4 else ""
+            if not ssh_rest:
+                send_whatsapp_message(
+                    target_chat,
+                    "💻 Uso rápido: /ssh <comando>  o  /ssh <t450|t470|mac> <comando>\n"
+                    "Para entrar en modo SSH interactivo continuo usa: /switchagent ssh",
+                )
+                return
+            override_h = None
+            ssh_cmd = ssh_rest
+            parts_ssh = ssh_rest.split(maxsplit=1)
+            if len(parts_ssh) > 1 and (parts_ssh[0].lower() in ("t450", "t470", "mac") or "@" in parts_ssh[0]):
+                override_h = parts_ssh[0]
+                ssh_cmd = parts_ssh[1]
+            threading.Thread(
+                target=run_ssh_turn,
+                args=(ssh_cmd, target_chat, session_key, 1, override_h, None, None),
+                daemon=True,
+            ).start()
+            return
+
         # Command: /help
         if body_clean.lower() in ["/help", "/commands"]:
             send_whatsapp_message(target_chat, get_help_message())
             return
 
         # Command: /model (alias: /models)
-        if body_clean.lower() in ("/model", "/models") or body_clean.lower().startswith("/model "):
-            agent_name, _mode = resolve_agent(session_key)
+        if body_clean.lower() in ("/model", "/models") or body_clean.lower().startswith(("/model ", "/models ")):
+            agent_name, _mode = resolve_agent(session_key, target_chat)
             parts = body_clean.split(maxsplit=1)
             arg = parts[1].strip() if len(parts) > 1 else ""
+
+            if agent_name == "ssh":
+                handle_host_command(target_chat, session_key, arg)
+                return
 
             if agent_name == "hermes":
                 if not arg:
@@ -2612,6 +3158,8 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
                 with lock:
                     user_models[session_key] = matched_id
                     save_sessions()
+                evict_warm_worker(session_key, reason=f"model switched to {matched_id}")
+                prewarm_session_worker(session_key)
                 send_whatsapp_message(
                     target_chat,
                     f"🤖 *Model Switched Successfully!*\nActive model is now: *{matched_label}* (`{matched_id}`)"
@@ -2662,16 +3210,23 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
                 rem = max(0, int(INACTIVITY_TIMEOUT_SECONDS - (time.time() - active_sessions.get(session_key, time.time()))))
                 has_hist = chat_history.get(session_key, False)
                 bound_conv = user_conversations.get(session_key)
-            agent_name, _mode = resolve_agent(session_key)
+            agent_name, _mode = resolve_agent(session_key, target_chat)
             if agent_name == "agy":
                 with lock:
                     active_model = user_models.get(session_key, DEFAULT_MODEL)
-                thinking_line = ""
+                wstat = warm_pool.status_for(session_key) if warm_pool is not None else {"warm": False}
+                w_line = f"• *Warm Worker:* Active (PID {wstat['pid']}, {wstat['turns']} turns)\n" if wstat.get("warm") else "• *Warm Worker:* Standby (spawns on next message)\n"
+                thinking_line = w_line
+            elif agent_name == "ssh":
+                h = get_ssh_host(session_key)
+                c = get_ssh_cwd(session_key, h) or "~"
+                active_model = f"host:{h}"
+                thinking_line = f"• *SSH CWD:* `{c}`\n"
             else:
                 active_model = get_hermes_model(session_key) or "deepseek-flash"
                 thinking_line = f"• *Thinking:* `{get_hermes_reasoning(session_key) or 'default'}`\n"
             conv_line = ""
-            if bound_conv:
+            if bound_conv and agent_name == "agy":
                 b_title = bound_conv.get("title", "Untitled")
                 b_id = bound_conv.get("id", "")
                 b_src = bound_conv.get("source", "agy").upper()
@@ -2687,30 +3242,34 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
                 target_chat,
                 f"🟢 *Agent Status: Active*\n"
                 f"• *Agent:* {agent_name}\n"
-                f"• *Model:* `{active_model}`\n"
+                f"• *Model / Target:* `{active_model}`\n"
                 f"{thinking_line}"
                 f"{conv_line}"
                 f"• *Context Active:* {'Yes (continuing)' if has_hist else 'No (fresh turn)'}\n"
                 f"{lock_line}\n"
-                f"Commands: `/conversation`, `/switchagent`, `/model`, `/reasoning`, `/clear`, `/lock`, `/help`"
+                f"Commands: `/switchagent`, `/model`, `/host`, `/grab`, `/ssh`, `/clear`, `/lock`, `/help`"
             )
             return
 
+        active_agent_now, _ = resolve_agent(session_key, target_chat)
+
         # Strict Slash Command Interceptor:
-        # Any message that starts with "/" is strictly read as a command.
-        # If it reached here without matching any valid command, report invalid and suggest /help.
+        # In SSH mode, allow absolute UNIX paths like `/usr/bin/python3` or `/etc/hosts` (2+ slashes in first token)
+        # to pass straight through to the shell while still catching mistyped single-slash bot commands!
         if body_clean.startswith("/"):
             cmd_token = body_clean.split()[0]
-            send_whatsapp_message(
-                target_chat,
-                f"⚠️ *Comando desconocido o inválido:* `{cmd_token}`\n\nUsa `/help` para ver la lista de comandos disponibles."
-            )
-            return
+            is_unix_path_in_ssh = (active_agent_now == "ssh" and cmd_token.count("/") >= 2 and not cmd_token.startswith("///"))
+            if not is_unix_path_in_ssh:
+                send_whatsapp_message(
+                    target_chat,
+                    f"⚠️ *Comando desconocido o inválido:* `{cmd_token}`\n\nUsa `/help` para ver la lista de comandos disponibles."
+                )
+                return
 
         # Conversational Selector / Paging Interceptor:
         # If the user was just shown a conversation list, check if this message is a selector
         # (e.g. "1", "#2", "select 3", "next", "prev", "page 2")
-        if try_handle_conversation_selector(target_chat, session_key, body_clean):
+        if active_agent_now != "ssh" and try_handle_conversation_selector(target_chat, session_key, body_clean):
             return
 
         # Document / Media Handling (single or multiple attachments)
@@ -2730,22 +3289,24 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
                 send_whatsapp_message(target_chat, "⚠️ Failed to download the attached file from WhatsApp.")
                 return
 
+        unique_media_paths = []
         if media_paths:
-            unique_paths = []
             seen = set()
             for p in media_paths:
                 key = os.path.normcase(os.path.abspath(str(p)))
                 if key not in seen:
                     seen.add(key)
-                    unique_paths.append(p)
-            file_block = "\n".join(f"- {p}" for p in unique_paths)
-            if actual_prompt:
-                actual_prompt = f"The user provided the following attached file(s):\n{file_block}\n\nUser's prompt: {actual_prompt}"
-            else:
-                actual_prompt = f"The user provided the following attached file(s):\n{file_block}\n\nPlease inspect, read, and summarize or analyze them."
-            print(f"[Bridge] [{session_key}] Attachments: {len(unique_paths)} file(s)", flush=True)
+                    unique_media_paths.append(p)
+            print(f"[Bridge] [{session_key}] Attachments: {len(unique_media_paths)} file(s)", flush=True)
+            # Only wrap in English LLM prompt when NOT in SSH mode; SSH mode stages $FILE directly!
+            if active_agent_now != "ssh":
+                file_block = "\n".join(f"- {p}" for p in unique_media_paths)
+                if actual_prompt:
+                    actual_prompt = f"The user provided the following attached file(s):\n{file_block}\n\nUser's prompt: {actual_prompt}"
+                else:
+                    actual_prompt = f"The user provided the following attached file(s):\n{file_block}\n\nPlease inspect, read, and summarize or analyze them."
 
-        if not actual_prompt:
+        if not actual_prompt and not (active_agent_now == "ssh" and unique_media_paths):
             return
 
         # Instant Preemption: if a previous task is active for this chat, interrupt it immediately
@@ -2771,9 +3332,11 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
                 chat = get_chat_agent(session_key)
                 generation = chat.get("generation", 1)
 
-            agent_name, _ = resolve_agent(session_key)
+            agent_name, _ = resolve_agent(session_key, target_chat)
             if agent_name == "agy":
                 model_label = active_model
+            elif agent_name == "ssh":
+                model_label = "ssh:" + get_ssh_host(session_key)
             else:
                 hm = get_hermes_model(session_key)
                 hr = get_hermes_reasoning(session_key)
@@ -2786,7 +3349,16 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
             typing_indicator.start()
             final_reply = None
             try:
-                if agent_name == "hermes":
+                if agent_name == "ssh":
+                    final_reply = run_ssh_turn(
+                        actual_prompt,
+                        target_chat,
+                        session_key,
+                        generation=generation,
+                        media_paths=unique_media_paths,
+                        turn=new_turn,
+                    )
+                elif agent_name == "hermes":
                     hermes_res = run_hermes_turn(actual_prompt, target_chat, session_key, generation)
                     if hermes_res.get("code") == "ok" and hermes_res.get("text"):
                         final_reply = hermes_res["text"]
@@ -2799,7 +3371,9 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
                         send_whatsapp_message(target_chat, "💡 Use /switchagent to switch to AGY.")
                 else:
                     final_reply = _run_agy_turn(actual_prompt, target_chat, session_key, active_model, continue_session, new_turn, typing_indicator)
-                    if final_reply and agy_quota_hit(final_reply):
+                    agy_meta = getattr(new_turn, "last_agy_meta", None) or {}
+                    quota_triggered = bool(agy_meta.get("is_quota"))
+                    if quota_triggered:
                         reset_secs = parse_reset_seconds(final_reply) or (AGY_QUOTA_COOLDOWN_HOURS * 3600)
                         rotated = False
                         if AGY_ACCOUNTS_ENABLED:
@@ -2826,10 +3400,12 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
                                     target_chat,
                                     f"↪️ Cuota agotada en *{cur_name or 'cuenta actual'}*. Cambiando a *{candidate}* y reintentando...",
                                 )
+                                evict_all_warm_workers(reason=f"quota rotate {cur_name} -> {candidate}")
                                 rc, _out = agy_accounts.activate(candidate)
                                 if rc == 0:
                                     retry_reply = _run_agy_turn(actual_prompt, target_chat, session_key, active_model, continue_session, new_turn, typing_indicator)
-                                    if retry_reply and agy_quota_hit(retry_reply):
+                                    retry_meta = getattr(new_turn, "last_agy_meta", None) or {}
+                                    if retry_meta.get("is_quota"):
                                         set_account_cooldown(candidate, parse_reset_seconds(retry_reply) or (AGY_QUOTA_COOLDOWN_HOURS * 3600))
                                         final_reply = None
                                         send_whatsapp_message(target_chat, "💡 La otra cuenta también agotó su cuota. Usa /switchagent para cambiar a Hermes.")
@@ -2839,7 +3415,7 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
                                 else:
                                     final_reply = None
                                     send_whatsapp_message(target_chat, "⚠️ No se pudo cambiar de cuenta. Usa /switchagent para cambiar a Hermes.")
-                        if not rotated and final_reply is None:
+                        if not rotated and (final_reply is None or quota_triggered):
                             set_backend_cooldown("agy", reset_secs)
                             send_whatsapp_message(target_chat, "💡 AGY quota reached. Use /switchagent to switch to Hermes.")
             finally:
@@ -2853,7 +3429,7 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
                 # Refresh inactivity timestamp on completion so long runs don't eat into user timeout
                 if session_key in active_sessions:
                     active_sessions[session_key] = time.time()
-                if final_reply and not str(final_reply).startswith("⚠️"):
+                if agent_name != "ssh" and final_reply and not str(final_reply).startswith("⚠️"):
                     chat_history[session_key] = True
                 save_sessions()
 
@@ -2911,6 +3487,16 @@ def handle_webhook_payload(post_data):
     body = payload.get("body", "") or ""
     has_media = payload.get("hasMedia", False)
     media_dict = payload.get("media") if has_media else None
+    location_dict = payload.get("location")
+    if isinstance(location_dict, dict) and location_dict.get("latitude") is not None and location_dict.get("longitude") is not None:
+        try:
+            lat_v = float(location_dict["latitude"])
+            lon_v = float(location_dict["longitude"])
+            loc_tag = f"[Ubicación GPS: {lat_v:.7f},{lon_v:.7f}]"
+            clean_body = "" if (isinstance(body, str) and body.strip().startswith("/9j/")) else body
+            body = f"{loc_tag} {clean_body}".strip() if clean_body else loc_tag
+        except (TypeError, ValueError):
+            pass
 
     # Ignore if both body and media are empty
     if not body and not has_media:
@@ -2947,6 +3533,28 @@ def handle_webhook_payload(post_data):
     if from_chat.endswith("@g.us") or to_chat.endswith("@g.us") or "status@broadcast" in (from_chat, to_chat):
         return
 
+    # 3.5. WaHarness Isolated CLI Channel (Mac <-> T450 over self-chat)
+    # Intercept !WAH_ / !CLI_ packets BEFORE @lid filtering and BEFORE normal
+    # "self" session routing so companion-device (Baileys) traffic never gets
+    # dropped by @lid rules and never collides with the WhatsApp assistant session.
+    if body_stripped.startswith(("!WAH_PROMPT:", "!WAH_TOOL_RES:", "!WAH_CMD:", "!WAH_POLL:", "!WAH_CHUNK:", "!CLI_PROMPT:", "!CLI_TOOL_RES:")):
+        base_from = from_chat.split(":")[0] + ("@" + from_chat.split("@")[1] if "@" in from_chat else "")
+        base_to = to_chat.split(":")[0] + ("@" + to_chat.split("@")[1] if "@" in to_chat else "")
+        if from_me or (base_from in MY_ACCOUNTS) or (base_to in MY_ACCOUNTS):
+            if waharness_backend is not None:
+                wah_target = "5218135537757@c.us"
+                for acc in MY_ACCOUNTS:
+                    if acc.endswith("@c.us"):
+                        wah_target = acc
+                        break
+                print(f"[Bridge] Routing WaHarness packet ({body_stripped[:28]}...) to isolated backend", flush=True)
+                threading.Thread(
+                    target=waharness_backend.handle_packet,
+                    args=(wah_target, body_stripped, _send_whatsapp_single_message),
+                    daemon=True,
+                ).start()
+            return
+
     # 4. Detect self-messages vs external messages
     is_self = (from_chat in MY_ACCOUNTS) and (to_chat in MY_ACCOUNTS)
     if not is_self and from_chat and from_chat == to_chat:
@@ -2980,7 +3588,12 @@ class BridgeHTTPServer(ThreadingHTTPServer):
 
 class WebhookHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        resp = b'{"status":"running","service":"WAHA-AGY-Bridge"}'
+        resp = json.dumps({
+            "status": "running",
+            "service": "WAHA-AGY-Bridge",
+            "waharness_backend": waharness_backend is not None,
+            "waharness_rpc_port": getattr(waharness_backend, "RPC_PORT", 5056) if waharness_backend is not None else None,
+        }).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(resp)))
@@ -3080,6 +3693,7 @@ def main():
     load_sessions()
     load_agent_state()
     fetch_dynamic_models()  # Pre-fetch models on startup
+    prewarm_session_worker("self")  # Pre-warm owner AGY worker in background so Turn 1 is instant!
 
     try:
         ok, _why = hermes_available()
@@ -3093,6 +3707,12 @@ def main():
 
     watchdog_thread = threading.Thread(target=session_inactivity_watchdog, daemon=True)
     watchdog_thread.start()
+
+    if waharness_backend is not None:
+        try:
+            waharness_backend.ensure_rpc_server()
+        except Exception as e:
+            print(f"[Bridge] Warning starting WaHarness RPC server: {e}", flush=True)
 
     threading.Thread(target=check_and_notify_restart, daemon=True).start()
 
