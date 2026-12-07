@@ -2,10 +2,11 @@
 
 A lightweight, multi-threaded Python bridge that connects **WhatsApp** (via self-hosted [WAHA — WhatsApp HTTP API](https://waha.devlike.pro/)) to your machine's agents, allowing you to remotely control the machine, switch models and backends, and send/receive documents & images directly from WhatsApp.
 
-Two agent backends, one bridge:
+Three agent backends, one bridge:
 
-- **AGY** — Google Antigravity CLI (primary, `agy.exe`)
+- **AGY** — Google Antigravity CLI (primary, `agy.exe` with persistent **Warm Worker Pool** via `warm_worker.py` to eliminate cold-start latency)
 - **Hermes** - [Nous Research Hermes Agent](https://hermes-agent.nousresearch.com) headless CLI running on **DeepSeek** (alternative backend)
+- **SSH** — Stateful in-chat terminal harness (`ssh_backend.py`, **owner-only**) supporting local PowerShell (`t450`), remote Windows SSH (`t470`), macOS (`mac`), and custom `user@host` targets with persistent `cwd`
 
 `/switchagent` cycles or selects the backend per chat. There is **no automatic router**: you choose the agent explicitly, and a quota/error just tells you to switch. The Hermes backend follows the **same `GEMINI.md` instructions and the same skills** as the AGY setup - they are synced into the Hermes profile before every run.
 
@@ -70,10 +71,14 @@ Two agent backends, one bridge:
 ### 🤖 Multi-Agent & Backend Routing
 | Command | Aliases | Description |
 | :--- | :--- | :--- |
-| `/switchagent` | `/agent`, `/harness` | Cycle between available agents (`agy` <-> `hermes`) |
+| `/switchagent` | `/agent`, `/harness` | Cycle between available agents (`agy` -> `hermes` -> `ssh`, owner-only for `ssh`) |
 | `/switchagent agy` | `/agent agy` | Explicitly switch active backend to Google Antigravity |
 | `/switchagent hermes` | `/agent hermes` | Explicitly switch active backend to Hermes (DeepSeek) |
-| `/switchagent status` | `/agent status` | Display current active agent and backend operational status |
+| `/switchagent ssh` | `/agent ssh` | Explicitly switch active backend to stateful SSH terminal mode (owner-only) |
+| `/switchagent status` | `/agent status` | Display current active agent, warm worker PID, and backend operational status |
+| `/host [target]` | `/hosts` | View or switch SSH target (`t450`, `t470`, `mac`, or `user@host[:port]`) |
+| `/grab <path>` | `/pull`, `/download` | Pull a file from the active SSH host directly into WhatsApp |
+| `/ssh [host] <cmd>` | — | Run a one-shot terminal command without leaving AGY or Hermes |
 
 ### 👤 Multi-Account Management (Owner Only)
 | Command | Subcommands | Description |
