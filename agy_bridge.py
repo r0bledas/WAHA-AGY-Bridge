@@ -151,7 +151,7 @@ DEFAULT_MODEL = "claude-sonnet-5-5-low"
 BOT_PREFIXES = (
     "🤖", "🔒", "🔓", "🟢", "⚠️", "🧹", "📋", "⏳", "⚙️", "🔄", "🔁",
     "💻", "🛑", "↪️", "💡", "ℹ️",
-    "!WAH_STREAM:", "!WAH_TOOL_REQ:", "!WAH_DONE:",
+    "!WAH_STREAM:", "!WAH_TOOL_REQ:", "!WAH_DONE:", "!WAH_FILE:", "!WAH_ACK:",
     "!CLI_STREAM:", "!CLI_TOOL_REQ:", "!CLI_DONE:",
 )
 
@@ -3376,6 +3376,7 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
                     if quota_triggered:
                         reset_secs = parse_reset_seconds(final_reply) or (AGY_QUOTA_COOLDOWN_HOURS * 3600)
                         rotated = False
+                        rotation_notified = False
                         if AGY_ACCOUNTS_ENABLED:
                             cur_info, _ = agy_accounts.current_account()
                             cur_name = (cur_info or {}).get("profile") or ""
@@ -3402,22 +3403,26 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
                                 )
                                 evict_all_warm_workers(reason=f"quota rotate {cur_name} -> {candidate}")
                                 rc, _out = agy_accounts.activate(candidate)
+                                print(f"[Bridge] [Accounts] activate({candidate}) rc={rc} out={(_out or '').strip()[:200]}", flush=True)
                                 if rc == 0:
                                     retry_reply = _run_agy_turn(actual_prompt, target_chat, session_key, active_model, continue_session, new_turn, typing_indicator)
                                     retry_meta = getattr(new_turn, "last_agy_meta", None) or {}
                                     if retry_meta.get("is_quota"):
                                         set_account_cooldown(candidate, parse_reset_seconds(retry_reply) or (AGY_QUOTA_COOLDOWN_HOURS * 3600))
                                         final_reply = None
+                                        rotation_notified = True
                                         send_whatsapp_message(target_chat, "💡 La otra cuenta también agotó su cuota. Usa /switchagent para cambiar a Hermes.")
                                     else:
                                         rotated = True
                                         final_reply = retry_reply
                                 else:
                                     final_reply = None
+                                    rotation_notified = True
                                     send_whatsapp_message(target_chat, "⚠️ No se pudo cambiar de cuenta. Usa /switchagent para cambiar a Hermes.")
                         if not rotated and (final_reply is None or quota_triggered):
                             set_backend_cooldown("agy", reset_secs)
-                            send_whatsapp_message(target_chat, "💡 AGY quota reached. Use /switchagent to switch to Hermes.")
+                            if not rotation_notified:
+                                send_whatsapp_message(target_chat, "💡 AGY quota reached. Use /switchagent to switch to Hermes.")
             finally:
                 typing_indicator.stop()
 
