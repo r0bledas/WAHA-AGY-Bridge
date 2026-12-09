@@ -152,6 +152,7 @@ BOT_PREFIXES = (
     "🤖", "🔒", "🔓", "🟢", "⚠️", "🧹", "📋", "⏳", "⚙️", "🔄", "🔁",
     "💻", "🛑", "↪️", "💡", "ℹ️",
     "!WAH_STREAM:", "!WAH_TOOL_REQ:", "!WAH_DONE:", "!WAH_FILE:", "!WAH_ACK:",
+    "!WTUN_RES:", "!WTUN_FILE:",
     "!CLI_STREAM:", "!CLI_TOOL_REQ:", "!CLI_DONE:",
 )
 
@@ -3621,6 +3622,31 @@ def handle_webhook_payload(post_data):
                     args=(wah_target, body_stripped, _send_whatsapp_single_message),
                     daemon=True,
                 ).start()
+            return
+
+    # 3.6. WaTunnel Isolated Zero-Rate HTTP/DNS Tunnel (Android/Termux <-> T450)
+    if body_stripped.startswith("!WTUN_REQ:"):
+        base_from = from_chat.split(":")[0] + ("@" + from_chat.split("@")[1] if "@" in from_chat else "")
+        base_to = to_chat.split(":")[0] + ("@" + to_chat.split("@")[1] if "@" in to_chat else "")
+        if from_me or (base_from in MY_ACCOUNTS) or (base_to in MY_ACCOUNTS):
+            wtun_target = "5218135537757@c.us"
+            for acc in MY_ACCOUNTS:
+                if acc.endswith("@c.us"):
+                    wtun_target = acc
+                    break
+            def _fwd_wtun(chat_t, body_t):
+                try:
+                    import urllib.request as _ur
+                    req = _ur.Request(
+                        "http://127.0.0.1:5065/webhook",
+                        data=json.dumps({"payload": {"from": chat_t, "body": body_t}}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    _ur.urlopen(req, timeout=30).read()
+                except Exception as exc:
+                    print(f"[Bridge] WaTunnel forward error: {exc}", flush=True)
+            threading.Thread(target=_fwd_wtun, args=(wtun_target, body_stripped), daemon=True).start()
             return
 
     # 4. Detect self-messages vs external messages
