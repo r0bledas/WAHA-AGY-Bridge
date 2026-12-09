@@ -173,3 +173,7 @@ AGY_INACTIVITY_TIMEOUT_SECONDS=600
 AGY_MAX_PROMPT_TIMEOUT_SECONDS=1800
 AGY_TOOL_TIMEOUT_SECONDS=1800
 ```
+
+## Credits & Acknowledgments
+- **lbjlaq/Antigravity-Manager** (`github.com/lbjlaq/Antigravity-Manager`): CloudCode `fetchAvailableModels` live quota endpoint discovery.
+- **Draculabo/AntigravityManager** (`github.com/Draculabo/AntigravityManager`): Independent model-family quota buckets (merged Gemini vs Claude) and proactive account rotation patterns.

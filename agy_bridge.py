@@ -433,16 +433,22 @@ def set_backend_cooldown(name, seconds):
         save_agent_state()
 
 
-def account_cooldown_remaining(name):
+def account_cooldown_remaining(name, bucket=None):
     with lock:
-        entry = agent_state.setdefault("accounts", {}).get(name, {})
-        cd = entry.get("cooldown_until", 0) or 0
+        entry = agent_state.setdefault("accounts", {}).get(name, {}) or {}
+        if bucket:
+            cd = (entry.get("buckets") or {}).get(bucket, 0) or 0
+        else:
+            bvals = list((entry.get("buckets") or {}).values())
+            cd = max([entry.get("cooldown_until", 0) or 0] + [v or 0 for v in bvals])
     return max(0, int(cd - time.time()))
 
 
-def set_account_cooldown(name, seconds):
+def set_account_cooldown(name, seconds, bucket="gemini"):
     with lock:
-        agent_state.setdefault("accounts", {})[name] = {"cooldown_until": time.time() + seconds}
+        accts = agent_state.setdefault("accounts", {})
+        entry = accts.setdefault(name, {})
+        entry.setdefault("buckets", {})[bucket] = time.time() + seconds
         save_agent_state()
 
 
@@ -2713,7 +2719,10 @@ def _handle_account_command(target_chat, session_key, body_clean):
                 marks.append(_fmt_cooldown(cd))
             mark = (" [" + ", ".join(marks) + "]") if marks else ""
             icon = "🔑" if p.get("has_credential") else "⚠️ sin credencial"
+            q_str = agy_accounts.format_quota_summary(agy_accounts.get_profile_quota(name)) if p.get("has_credential") else ""
             lines.append(f"{icon} *{name}* — {email}{mark}")
+            if q_str:
+                lines.append(f"   └ {q_str}")
         auto = accounts_auto_enabled()
         lines.append("")
         lines.append("Rotación automática: " + ("ON ✅" if auto else "OFF ❌") + " (/account auto on|off)")
@@ -2756,7 +2765,10 @@ def _handle_account_command(target_chat, session_key, body_clean):
             send_whatsapp_message(target_chat, "⚠️ No hay sesión de agy en este equipo.")
             return
         prof = cur.get("profile") or "(sin perfil)"
-        send_whatsapp_message(target_chat, f"🔑 En uso: {cur.get('email')}\n📁 Perfil: {prof}")
+        q_line = ""
+        if cur.get("profile"):
+            q_line = "\n📊 " + agy_accounts.format_quota_summary(agy_accounts.get_profile_quota(cur["profile"], force=True))
+        send_whatsapp_message(target_chat, f"🔑 En uso: {cur.get('email')}\n📁 Perfil: {prof}{q_line}")
         return
 
     if sub == "add":
@@ -3370,6 +3382,42 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
                         send_whatsapp_message(target_chat, f"⚠️ Hermes error: {err}")
                         send_whatsapp_message(target_chat, "💡 Use /switchagent to switch to AGY.")
                 else:
+                    req_bucket = agy_accounts.model_quota_bucket(active_model) if AGY_ACCOUNTS_ENABLED else "gemini"
+                    # Proactive pre-flight rotation: if active profile is at 0% for this bucket (gemini vs claude), switch before hitting 429
+                    if AGY_ACCOUNTS_ENABLED and accounts_auto_enabled() and not new_turn.is_interrupted.is_set():
+                        try:
+                            cur_info_pre, _ = agy_accounts.current_account()
+                            cur_name_pre = (cur_info_pre or {}).get("profile") or ""
+                            if cur_name_pre:
+                                cur_q = agy_accounts.get_profile_quota(cur_name_pre)
+                                b_info = (cur_q or {}).get(req_bucket)
+                                if b_info is not None and b_info.get("pct", 100) <= 0.5:
+                                    profiles_pre, _ = agy_accounts.list_profiles()
+                                    best_cand = None
+                                    best_pct = 0.5
+                                    for p in profiles_pre:
+                                        pname = p.get("name")
+                                        if not pname or pname == cur_name_pre or not p.get("has_credential"):
+                                            continue
+                                        if account_cooldown_remaining(pname, bucket=req_bucket) > 0:
+                                            continue
+                                        pq = agy_accounts.get_profile_quota(pname)
+                                        pb = (pq or {}).get(req_bucket)
+                                        ppct = pb.get("pct", 0) if pb else 0
+                                        if ppct > best_pct:
+                                            best_pct = ppct
+                                            best_cand = pname
+                                    if best_cand:
+                                        send_whatsapp_message(
+                                            target_chat,
+                                            f"⚡ Cuota {req_bucket} en 0% en *{cur_name_pre}*. Cambiando proactivamente a *{best_cand}* ({int(round(best_pct))}%)...",
+                                        )
+                                        evict_all_warm_workers(reason=f"proactive quota rotate {cur_name_pre} -> {best_cand}")
+                                        rc_pre, out_pre = agy_accounts.activate(best_cand)
+                                        print(f"[Bridge] [Accounts] proactive activate({best_cand}) rc={rc_pre} out={(out_pre or '').strip()[:200]}", flush=True)
+                        except Exception as pre_exc:
+                            print(f"[Bridge] [Accounts] proactive quota check skipped: {pre_exc}", flush=True)
+
                     final_reply = _run_agy_turn(actual_prompt, target_chat, session_key, active_model, continue_session, new_turn, typing_indicator)
                     agy_meta = getattr(new_turn, "last_agy_meta", None) or {}
                     quota_triggered = bool(agy_meta.get("is_quota"))
@@ -3381,25 +3429,22 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
                             cur_info, _ = agy_accounts.current_account()
                             cur_name = (cur_info or {}).get("profile") or ""
                             if cur_name:
-                                set_account_cooldown(cur_name, reset_secs)
+                                set_account_cooldown(cur_name, reset_secs, bucket=req_bucket)
                             candidate = None
                             if accounts_auto_enabled() and not new_turn.is_interrupted.is_set():
                                 profiles, _err = agy_accounts.list_profiles()
-                                with lock:
-                                    accts = agent_state.setdefault("accounts", {})
-                                    now_ts = time.time()
-                                    candidates = [
-                                        p.get("name")
-                                        for p in profiles
-                                        if p.get("has_credential")
-                                        and p.get("name") != cur_name
-                                        and (accts.get(p.get("name") or "", {}).get("cooldown_until", 0) or 0) <= now_ts
-                                    ]
+                                candidates = [
+                                    p.get("name")
+                                    for p in profiles
+                                    if p.get("has_credential")
+                                    and p.get("name") != cur_name
+                                    and account_cooldown_remaining(p.get("name") or "", bucket=req_bucket) <= 0
+                                ]
                                 candidate = candidates[0] if candidates else None
                             if candidate:
                                 send_whatsapp_message(
                                     target_chat,
-                                    f"↪️ Cuota agotada en *{cur_name or 'cuenta actual'}*. Cambiando a *{candidate}* y reintentando...",
+                                    f"↪️ Cuota {req_bucket} agotada en *{cur_name or 'cuenta actual'}*. Cambiando a *{candidate}* y reintentando...",
                                 )
                                 evict_all_warm_workers(reason=f"quota rotate {cur_name} -> {candidate}")
                                 rc, _out = agy_accounts.activate(candidate)
@@ -3408,10 +3453,10 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
                                     retry_reply = _run_agy_turn(actual_prompt, target_chat, session_key, active_model, continue_session, new_turn, typing_indicator)
                                     retry_meta = getattr(new_turn, "last_agy_meta", None) or {}
                                     if retry_meta.get("is_quota"):
-                                        set_account_cooldown(candidate, parse_reset_seconds(retry_reply) or (AGY_QUOTA_COOLDOWN_HOURS * 3600))
+                                        set_account_cooldown(candidate, parse_reset_seconds(retry_reply) or (AGY_QUOTA_COOLDOWN_HOURS * 3600), bucket=req_bucket)
                                         final_reply = None
                                         rotation_notified = True
-                                        send_whatsapp_message(target_chat, "💡 La otra cuenta también agotó su cuota. Usa /switchagent para cambiar a Hermes.")
+                                        send_whatsapp_message(target_chat, f"💡 La otra cuenta también agotó su cuota de {req_bucket}. Usa /switchagent para cambiar a Hermes.")
                                     else:
                                         rotated = True
                                         final_reply = retry_reply
