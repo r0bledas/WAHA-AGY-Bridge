@@ -1689,6 +1689,24 @@ def _run_agy_turn(prompt, target_chat, session_key, model, continue_session, tur
             send_whatsapp_message(target_chat, f"🤖 AGY:\n{chunk}")
 
         def _on_tool(t_name, raw_hint):
+            if t_name == "update_steps" and raw_hint:
+                try:
+                    import ast as _ast
+                    s_raw = raw_hint.strip()
+                    if s_raw.startswith("steps="):
+                        s_raw = s_raw[6:].strip()
+                    steps_list = _ast.literal_eval(s_raw)
+                    if isinstance(steps_list, list) and steps_list:
+                        icon_map = {"done": "✅", "in_progress": "⏳", "failed": "❌", "skipped": "⏭️"}
+                        lines = ["📋 Progreso:"]
+                        for st in steps_list:
+                            if isinstance(st, dict):
+                                ic = icon_map.get(st.get("status", "pending"), "⬜")
+                                lines.append(f"{ic} {st.get('title', '')}")
+                        send_whatsapp_message(target_chat, "\n".join(lines))
+                        return
+                except Exception:
+                    pass
             param_hint = f" ({raw_hint})" if raw_hint else ""
             send_tool_note(target_chat, f"Ejecutando: {t_name}{param_hint}")
 
