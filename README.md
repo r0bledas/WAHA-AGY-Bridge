@@ -177,3 +177,14 @@ AGY_TOOL_TIMEOUT_SECONDS=1800
 ## Credits & Acknowledgments
 - **lbjlaq/Antigravity-Manager** (`github.com/lbjlaq/Antigravity-Manager`): CloudCode `fetchAvailableModels` live quota endpoint discovery.
 - **Draculabo/AntigravityManager** (`github.com/Draculabo/AntigravityManager`): Independent model-family quota buckets (merged Gemini vs Claude) and proactive account rotation patterns.
+
+---
+
+## Ecosystem & You May Also Be Interested In
+
+These are independent products that layer cleanly on top of each other:
+
+- **[AGY-Portable](https://github.com/r0bledas/AGY-Portable)** — The portable multi-OS AGY CLI runtime & multi-account vault manager that WAHA-AGY-Bridge builds on top of.
+- **[WAHA-AGY-Bridge](https://github.com/r0bledas/WAHA-AGY-Bridge)** *(this repo)* — 24/7 WhatsApp AI bridge with warm worker pool, live 2-bucket quota auto-rotation, Tunnel SSH, and zero-rate Web Engine.
+- **[WaHarness](https://github.com/r0bledas/WaHarness)** — Built on top of WAHA-AGY-Bridge; native macOS SwiftUI app + OpenCode-style terminal TUI client over zero-rated WhatsApp.
+- **WAHA-SSH** *(standalone edition, coming soon)* — A stripped-down, zero-AI Tunnel SSH-over-WhatsApp utility for remote shell access over zero-rated mobile data (full Tunnel SSH remains built into WAHA-AGY-Bridge as-is).
