@@ -118,21 +118,26 @@ def model_quota_bucket(model_name):
 
 def _fmt_reset_in(reset_iso):
     if not reset_iso:
-        return ""
+        return "", ""
     try:
         ts = datetime.datetime.fromisoformat(reset_iso.replace("Z", "+00:00"))
         now = datetime.datetime.now(datetime.timezone.utc)
         secs = max(0, int((ts - now).total_seconds()))
+        window = "semanal" if secs > 24 * 3600 else "5h"
         if secs < 60:
-            return f"{secs}s"
+            return f"{secs}s", window
         mins = secs // 60
         if mins < 60:
-            return f"{mins}m"
+            return f"{mins}m", window
         hrs = mins // 60
         rem_m = mins % 60
-        return f"{hrs}h {rem_m}m" if rem_m else f"{hrs}h"
+        if hrs >= 24:
+            days = hrs // 24
+            rem_h = hrs % 24
+            return (f"{days}d {rem_h}h" if rem_h else f"{days}d"), window
+        return (f"{hrs}h {rem_m}m" if rem_m else f"{hrs}h"), window
     except Exception:
-        return ""
+        return "", ""
 
 
 def _read_profile_access_token(profile_name):
@@ -197,14 +202,13 @@ def get_profile_quota(profile_name, force=False, timeout=8):
             continue
         frac = float(qi.get("remainingFraction") or 0.0)
         reset_iso = qi.get("resetTime") or ""
+        reset_in, window = _fmt_reset_in(reset_iso)
         entry = {
-            "id": m_id,
-            "name": (info.get("displayName") or "").strip() or m_id,
             "pct": round(frac * 100.0, 1),
             "reset_iso": reset_iso,
-            "reset_in": _fmt_reset_in(reset_iso),
+            "reset_in": reset_in,
+            "window": window,
         }
-        model_entries.append(entry)
         b = "claude" if "claude" in ml else ("gemini" if "gemini" in ml else None)
         if b and (buckets[b] is None or entry["pct"] < buckets[b]["pct"]):
             buckets[b] = entry
@@ -212,7 +216,6 @@ def get_profile_quota(profile_name, force=False, timeout=8):
     res = {
         "gemini": buckets["gemini"],
         "claude": buckets["claude"],
-        "models": model_entries,
         "error": "",
     }
     _QUOTA_CACHE[profile_name] = (now, res)
@@ -232,31 +235,20 @@ def format_quota_summary(q):
 
 
 def format_quota_full(q, indent="   "):
-    """Format full per-model quota breakdown for WhatsApp."""
+    """Format clean per-family (Gemini & Claude) quota breakdown for WhatsApp."""
     if not q or q.get("error"):
         return f"{indent}⚠️ {(q or {}).get('error', 'quota unavailable')}"
-    models = q.get("models") or []
-    if not models:
-        return f"{indent}{format_quota_summary(q)}"
 
     lines = []
-    # Summary header line
-    summary = format_quota_summary(q)
-    if summary:
-        lines.append(f"{indent}📊 *{summary}*")
-
-    # Deduplicate identical (display_name, pct, reset_in) entries (e.g., multiple aliases)
-    seen = set()
-    for m in models:
-        label = m.get("name") or m.get("id") or "?"
-        pct = m.get("pct", 0.0)
-        rst = m.get("reset_in") or ""
-        key = (label, pct, rst)
-        if key in seen:
+    for label, key in (("Gemini", "gemini"), ("Claude", "claude")):
+        b = q.get(key)
+        if b is None:
             continue
-        seen.add(key)
+        pct = b.get("pct", 0.0)
         pct_str = f"{int(pct)}%" if pct == int(pct) else f"{pct:.1f}%"
         dot = "🟢" if pct >= 50 else ("🟡" if pct >= 15 else "🔴")
-        rst_str = f" · ⏱️ {rst}" if rst else ""
-        lines.append(f"{indent}{dot} `{label}`: *{pct_str}*{rst_str}")
-    return "\n".join(lines)
+        win = b.get("window") or "5h"
+        rst = b.get("reset_in") or ""
+        rst_str = f" · ⏱️ {rst} ({win})" if rst else ""
+        lines.append(f"{indent}{dot} *{label}:* `{pct_str}`{rst_str}")
+    return "\n".join(lines) if lines else f"{indent}no quota data"
