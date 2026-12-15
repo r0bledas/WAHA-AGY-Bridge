@@ -2720,6 +2720,7 @@ def _handle_account_command(target_chat, session_key, body_clean):
     arg = parts[2] if len(parts) > 2 else ""
 
     if low in ("/accounts", "/account") or sub in ("list", "ls"):
+        send_whatsapp_message(target_chat, "⏳ Fetching account info...")
         profiles, err = agy_accounts.list_profiles()
         if err and not profiles:
             send_whatsapp_message(target_chat, f"⚠️ {err}")
@@ -2782,6 +2783,7 @@ def _handle_account_command(target_chat, session_key, body_clean):
         return
 
     if sub in ("status", "quota"):
+        send_whatsapp_message(target_chat, "⏳ Fetching account info...")
         if arg:
             profiles, _ = agy_accounts.list_profiles()
             matched = next((p for p in profiles if (p.get("name") or "").lower() == arg.lower()), None)
@@ -2834,6 +2836,7 @@ def _handle_account_command(target_chat, session_key, body_clean):
         profiles, _ = agy_accounts.list_profiles()
         matched = next((p for p in profiles if (p.get("name") or "").lower() == sub), None)
         if matched:
+            send_whatsapp_message(target_chat, "⏳ Fetching account info...")
             pname = matched["name"]
             email = matched.get("email") or "sin email"
             allow_swap = not bool(active_turns.get(session_key))

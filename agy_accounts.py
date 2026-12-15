@@ -348,7 +348,7 @@ def format_quota_full(q, indent="   "):
         return f"{indent}⚠️ {(q or {}).get('error', 'quota unavailable')}"
 
     lines = []
-    for label, key in (("Gemini", "gemini"), ("Claude & GPT", "claude")):
+    for label, key in (("Gemini", "gemini"), ("Claude", "claude")):
         fam = q.get(key)
         if not fam:
             continue
