@@ -2742,7 +2742,8 @@ def _handle_account_command(target_chat, session_key, body_clean):
                 marks.append(_fmt_cooldown(cd))
             mark = (" [" + ", ".join(marks) + "]") if marks else ""
             icon = "🔑" if p.get("has_credential") else "⚠️ sin credencial"
-            q_str = agy_accounts.format_quota_full(agy_accounts.get_profile_quota(name, force=True)) if p.get("has_credential") else ""
+            allow_swap = not bool(active_turns.get(session_key))
+            q_str = agy_accounts.format_quota_full(agy_accounts.get_profile_usage(name, force=True, allow_swap=allow_swap)) if p.get("has_credential") else ""
             lines.append(f"{icon} *{name}* — {email}{mark}")
             if q_str:
                 lines.append(q_str)
@@ -2790,7 +2791,8 @@ def _handle_account_command(target_chat, session_key, body_clean):
                 return
             pname = matched["name"]
             email = matched.get("email") or "sin email"
-            q_full = agy_accounts.format_quota_full(agy_accounts.get_profile_quota(pname, force=True), indent="")
+            allow_swap = not bool(active_turns.get(session_key))
+            q_full = agy_accounts.format_quota_full(agy_accounts.get_profile_usage(pname, force=True, allow_swap=allow_swap), indent="")
             send_whatsapp_message(target_chat, f"🔑 *{pname}* — {email}\n\n{q_full}")
             return
         cur, err = agy_accounts.current_account()
@@ -2803,7 +2805,7 @@ def _handle_account_command(target_chat, session_key, body_clean):
         prof = cur.get("profile") or "(sin perfil)"
         q_block = ""
         if cur.get("profile"):
-            q_block = "\n\n" + agy_accounts.format_quota_full(agy_accounts.get_profile_quota(cur["profile"], force=True), indent="")
+            q_block = "\n\n" + agy_accounts.format_quota_full(agy_accounts.get_profile_usage(cur["profile"], force=True, allow_swap=False), indent="")
         send_whatsapp_message(target_chat, f"🔑 En uso: {cur.get('email')}\n📁 Perfil: *{prof}*{q_block}")
         return
 
@@ -2834,7 +2836,8 @@ def _handle_account_command(target_chat, session_key, body_clean):
         if matched:
             pname = matched["name"]
             email = matched.get("email") or "sin email"
-            q_full = agy_accounts.format_quota_full(agy_accounts.get_profile_quota(pname, force=True), indent="")
+            allow_swap = not bool(active_turns.get(session_key))
+            q_full = agy_accounts.format_quota_full(agy_accounts.get_profile_usage(pname, force=True, allow_swap=allow_swap), indent="")
             send_whatsapp_message(target_chat, f"🔑 *{pname}* — {email}\n\n{q_full}")
             return
 
@@ -3304,7 +3307,7 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
                 prewarm_session_worker(session_key)
                 send_whatsapp_message(
                     target_chat,
-                    f"🤖 *Model Switched Successfully!*\nActive model is now: *{matched_label}* (`{matched_id}`)"
+                    f"🤖 *Model Switched:* *{matched_label}*"
                 )
             else:
                 send_whatsapp_message(

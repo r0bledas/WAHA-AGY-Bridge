@@ -17,8 +17,11 @@ import datetime
 import json
 import os
 import subprocess
+import threading
 import time
 import urllib.request
+
+_VAULT_LOCK = threading.Lock()
 
 # Configured by agy_bridge at import time; defaults mirror agy_bridge.
 AGY_DIR = os.environ.get("AGY_DIR", r"C:\Users\T450\Downloads\AGY-Portable-v1.6.0-All-Platforms")
@@ -234,21 +237,139 @@ def format_quota_summary(q):
     return " | ".join(parts) if parts else "no quota data"
 
 
+def _agy_exe_path():
+    return os.path.join(AGY_DIR, "Windows", "bin", "agy.exe")
+
+
+def _agy_env():
+    env = os.environ.copy()
+    home = os.path.join(AGY_DIR, "data", "home")
+    if os.path.isdir(home):
+        env["USERPROFILE"] = home
+        env["HOME"] = home
+    return env
+
+
+def _parse_usage_json(data):
+    groups = (((data or {}).get("command") or {}).get("data") or {}).get("groups") or []
+    out = {"gemini": {}, "claude": {}, "error": ""}
+    for g in groups:
+        gname = (g.get("name") or "").lower()
+        fam = "claude" if ("claude" in gname or "gpt" in gname or "3p" in gname) else ("gemini" if "gemini" in gname else None)
+        if not fam:
+            continue
+        for b in g.get("buckets") or []:
+            win = (b.get("window") or "").lower()
+            if win not in ("weekly", "5h"):
+                bid = (b.get("id") or "").lower()
+                win = "weekly" if "weekly" in bid else ("5h" if "5h" in bid else "")
+            if not win:
+                continue
+            frac = float(b.get("remaining_fraction") if b.get("remaining_fraction") is not None else 0.0)
+            reset_iso = b.get("reset_time") or ""
+            reset_in, _ = _fmt_reset_in(reset_iso)
+            out[fam][win] = {
+                "pct": round(frac * 100.0, 1),
+                "reset_iso": reset_iso,
+                "reset_in": reset_in,
+            }
+    return out
+
+
+def _run_agy_usage(timeout=20):
+    exe = _agy_exe_path()
+    if not os.path.isfile(exe):
+        return None, "agy.exe not found"
+    try:
+        proc = subprocess.run(
+            [exe, "usage", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_agy_env(),
+            timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        raw = (proc.stdout or "").strip()
+        if proc.returncode != 0 or not raw:
+            return None, (proc.stderr or raw or f"agy usage exit {proc.returncode}").strip()[:200]
+        # Find the JSON object line
+        for line in reversed(raw.splitlines()):
+            line = line.strip()
+            if line.startswith("{"):
+                return _parse_usage_json(json.loads(line)), ""
+        return None, "invalid usage JSON"
+    except Exception as exc:
+        return None, str(exc)
+
+
+def get_profile_usage(profile_name, force=False, allow_swap=True):
+    """Query live 5h + weekly quota for any saved profile via `agy.exe usage --json`."""
+    cache_key = f"usage:{profile_name}"
+    now = time.time()
+    cached = _QUOTA_CACHE.get(cache_key)
+    if not force and cached and (now - cached[0]) < _QUOTA_TTL_SECS:
+        return cached[1]
+
+    with _VAULT_LOCK:
+        cur, _ = current_account()
+        cur_prof = (cur or {}).get("profile") or ""
+        needs_swap = bool(profile_name and cur_prof and profile_name.lower() != cur_prof.lower())
+        if needs_swap and not allow_swap:
+            return {"gemini": {}, "claude": {}, "error": "tarea en curso (no se puede consultar otro perfil ahora)"}
+
+        swapped = False
+        try:
+            if needs_swap:
+                rc, out = activate(profile_name)
+                if rc != 0:
+                    return {"gemini": {}, "claude": {}, "error": out or f"no se pudo activar {profile_name}"}
+                swapped = True
+
+            parsed, err = _run_agy_usage()
+            if swapped:
+                try:
+                    refresh_active()
+                except Exception:
+                    pass
+            if parsed is None:
+                return {"gemini": {}, "claude": {}, "error": err or "usage fetch failed"}
+            _QUOTA_CACHE[cache_key] = (now, parsed)
+            return parsed
+        finally:
+            if swapped and cur_prof:
+                activate(cur_prof)
+
+
 def format_quota_full(q, indent="   "):
-    """Format clean per-family (Gemini & Claude) quota breakdown for WhatsApp."""
+    """Format clean per-family (Gemini & Claude) 5h + weekly quota breakdown for WhatsApp."""
     if not q or q.get("error"):
         return f"{indent}⚠️ {(q or {}).get('error', 'quota unavailable')}"
 
     lines = []
-    for label, key in (("Gemini", "gemini"), ("Claude", "claude")):
-        b = q.get(key)
-        if b is None:
+    for label, key in (("Gemini", "gemini"), ("Claude & GPT", "claude")):
+        fam = q.get(key)
+        if not fam:
             continue
-        pct = b.get("pct", 0.0)
-        pct_str = f"{int(pct)}%" if pct == int(pct) else f"{pct:.1f}%"
-        dot = "🟢" if pct >= 50 else ("🟡" if pct >= 15 else "🔴")
-        win = b.get("window") or "5h"
-        rst = b.get("reset_in") or ""
-        rst_str = f" · ⏱️ {rst} ({win})" if rst else ""
-        lines.append(f"{indent}{dot} *{label}:* `{pct_str}`{rst_str}")
+        if isinstance(fam, dict) and ("weekly" in fam or "5h" in fam):
+            lines.append(f"{indent}*{label}:*")
+            for w_label, w_key in (("Weekly", "weekly"), ("5h", "5h")):
+                b = fam.get(w_key)
+                if not b:
+                    continue
+                pct = b.get("pct", 0.0)
+                pct_str = f"{int(round(pct))}%"
+                dot = "🟢" if pct >= 50 else ("🟡" if pct >= 15 else "🔴")
+                rst = b.get("reset_in") or ""
+                rst_str = f" · ⏱️ {rst}" if rst else ""
+                lines.append(f"{indent}  {dot} {w_label}: `{pct_str}`{rst_str}")
+        else:
+            # Fallback for legacy single-bucket dict
+            pct = fam.get("pct", 0.0)
+            pct_str = f"{int(round(pct))}%"
+            dot = "🟢" if pct >= 50 else ("🟡" if pct >= 15 else "🔴")
+            rst = fam.get("reset_in") or ""
+            rst_str = f" · ⏱️ {rst}" if rst else ""
+            lines.append(f"{indent}{dot} *{label}:* `{pct_str}`{rst_str}")
     return "\n".join(lines) if lines else f"{indent}no quota data"
