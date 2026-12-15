@@ -2883,6 +2883,7 @@ def get_help_message():
         "• `/reasoning <level>` - e.g. `/reasoning high` (aliases: /thinking, /effort)\n"
         "• `/clear` - Reset context and start a clean session\n"
         "• `/compact` - Compact/shrink the active AGY conversation (keeps backup; `/compact undo` to restore)\n"
+        "• `/token` - Show active context window token count for the current AGY conversation\n"
         "• `/status` - Check timeout countdown & active model\n"
         "• `/lock` - Manually lock the session\n"
         "• `/restart` (or `///restart`) - Hard reset & reboot bridge tunnel if unresponsive\n"
@@ -3124,6 +3125,75 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
                     target_chat,
                     f"❌ *Error al compactar:* `{e}`"
                 )
+            return
+
+        # Command: /token or /tokens
+        if body_clean.lower() in ["/token", "/tokens"]:
+            agent_name, _mode = resolve_agent(session_key, target_chat)
+            if agent_name != "agy":
+                send_whatsapp_message(
+                    target_chat,
+                    f"⚠️ `/token` solo está disponible en modo *AGY* (modo actual: `{agent_name}`)."
+                )
+                return
+            with lock:
+                conv_entry = user_conversations.get(session_key)
+                conv_id = conv_entry.get("id") if isinstance(conv_entry, dict) else None
+            if not conv_id:
+                send_whatsapp_message(
+                    target_chat,
+                    "📊 *Contexto activo:* `0 tokens` (conversación nueva sin historial)."
+                )
+                return
+
+            transcript_path = os.path.join(
+                AGY_DIR, "data", "home", ".gemini", "antigravity-cli",
+                "brain", conv_id, ".system_generated", "logs", "transcript.jsonl"
+            )
+            if not os.path.isfile(transcript_path):
+                send_whatsapp_message(
+                    target_chat,
+                    f"⚠️ No se encontró `transcript.jsonl` para `{conv_id[:8]}`."
+                )
+                return
+
+            try:
+                last_pr = None
+                total_steps = 0
+                with open(transcript_path, "r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        total_steps += 1
+                        try:
+                            obj = json.loads(line)
+                        except Exception:
+                            continue
+                        if obj.get("type") == "PLANNER_RESPONSE":
+                            last_pr = obj
+                if not last_pr:
+                    send_whatsapp_message(
+                        target_chat,
+                        f"📊 *Conversación* `{conv_id[:8]}`: aún sin turnos registrados."
+                    )
+                    return
+                in_tok = int(last_pr.get("input_tokens") or 0)
+                cache_tok = int(last_pr.get("cache_read_tokens") or 0)
+                out_tok = int(last_pr.get("output_tokens") or 0)
+                ctx_tok = in_tok + cache_tok
+                model_used = last_pr.get("model") or "?"
+                pct_1m = round((ctx_tok / 1_000_000) * 100.0, 1)
+                send_whatsapp_message(
+                    target_chat,
+                    f"🧮 *Tokens en contexto* (`{conv_id[:8]}`)\n\n"
+                    f"• *Contexto activo:* `{ctx_tok:,}` tokens ({pct_1m}% de 1M)\n"
+                    f"• *Cacheados:* `{cache_tok:,}` · *Nuevos:* `{in_tok:,}`\n"
+                    f"• *Última salida:* `{out_tok:,}` tokens\n"
+                    f"• *Pasos:* `{total_steps}` · *Modelo:* `{model_used}`"
+                )
+            except Exception as e:
+                send_whatsapp_message(target_chat, f"❌ Error leyendo tokens: `{e}`")
             return
 
         # Command: /conversation, /conv, /select, /choose, /pick (and any subcommands/hyphenated variants)
