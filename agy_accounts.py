@@ -180,31 +180,41 @@ def get_profile_quota(profile_name, force=False, timeout=8):
             last_err = str(exc)
 
     if resp_data is None:
-        return {"gemini": None, "claude": None, "error": last_err or "quota fetch failed"}
+        err_msg = last_err or "quota fetch failed"
+        if "401" in err_msg:
+            err_msg = f"token expirado (usa `/account use {profile_name}` para refrescar)"
+        return {"gemini": None, "claude": None, "models": [], "error": err_msg}
 
     models = resp_data.get("models") or {}
     buckets = {"gemini": None, "claude": None}
-    for m_id, info in models.items():
+    model_entries = []
+    for m_id, info in sorted(models.items()):
         qi = info.get("quotaInfo") or {}
         if "remainingFraction" not in qi:
             continue
         ml = m_id.lower()
         if "tab_" in ml:
             continue
-        b = "claude" if "claude" in ml else ("gemini" if "gemini" in ml else None)
-        if not b:
-            continue
         frac = float(qi.get("remainingFraction") or 0.0)
         reset_iso = qi.get("resetTime") or ""
         entry = {
+            "id": m_id,
+            "name": (info.get("displayName") or "").strip() or m_id,
             "pct": round(frac * 100.0, 1),
             "reset_iso": reset_iso,
             "reset_in": _fmt_reset_in(reset_iso),
         }
-        if buckets[b] is None or entry["pct"] < buckets[b]["pct"]:
+        model_entries.append(entry)
+        b = "claude" if "claude" in ml else ("gemini" if "gemini" in ml else None)
+        if b and (buckets[b] is None or entry["pct"] < buckets[b]["pct"]):
             buckets[b] = entry
 
-    res = {"gemini": buckets["gemini"], "claude": buckets["claude"], "error": ""}
+    res = {
+        "gemini": buckets["gemini"],
+        "claude": buckets["claude"],
+        "models": model_entries,
+        "error": "",
+    }
     _QUOTA_CACHE[profile_name] = (now, res)
     return res
 
@@ -219,3 +229,34 @@ def format_quota_summary(q):
             rst = f" ({b['reset_in']})" if b.get("reset_in") else ""
             parts.append(f"{label} {int(round(b['pct']))}%{rst}")
     return " | ".join(parts) if parts else "no quota data"
+
+
+def format_quota_full(q, indent="   "):
+    """Format full per-model quota breakdown for WhatsApp."""
+    if not q or q.get("error"):
+        return f"{indent}⚠️ {(q or {}).get('error', 'quota unavailable')}"
+    models = q.get("models") or []
+    if not models:
+        return f"{indent}{format_quota_summary(q)}"
+
+    lines = []
+    # Summary header line
+    summary = format_quota_summary(q)
+    if summary:
+        lines.append(f"{indent}📊 *{summary}*")
+
+    # Deduplicate identical (display_name, pct, reset_in) entries (e.g., multiple aliases)
+    seen = set()
+    for m in models:
+        label = m.get("name") or m.get("id") or "?"
+        pct = m.get("pct", 0.0)
+        rst = m.get("reset_in") or ""
+        key = (label, pct, rst)
+        if key in seen:
+            continue
+        seen.add(key)
+        pct_str = f"{int(pct)}%" if pct == int(pct) else f"{pct:.1f}%"
+        dot = "🟢" if pct >= 50 else ("🟡" if pct >= 15 else "🔴")
+        rst_str = f" · ⏱️ {rst}" if rst else ""
+        lines.append(f"{indent}{dot} `{label}`: *{pct_str}*{rst_str}")
+    return "\n".join(lines)

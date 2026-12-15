@@ -2742,13 +2742,14 @@ def _handle_account_command(target_chat, session_key, body_clean):
                 marks.append(_fmt_cooldown(cd))
             mark = (" [" + ", ".join(marks) + "]") if marks else ""
             icon = "🔑" if p.get("has_credential") else "⚠️ sin credencial"
-            q_str = agy_accounts.format_quota_summary(agy_accounts.get_profile_quota(name)) if p.get("has_credential") else ""
+            q_str = agy_accounts.format_quota_full(agy_accounts.get_profile_quota(name, force=True)) if p.get("has_credential") else ""
             lines.append(f"{icon} *{name}* — {email}{mark}")
             if q_str:
-                lines.append(f"   └ {q_str}")
+                lines.append(q_str)
         auto = accounts_auto_enabled()
         lines.append("")
         lines.append("Rotación automática: " + ("ON ✅" if auto else "OFF ❌") + " (/account auto on|off)")
+        lines.append("Ver una cuenta: `/account status <nombre>` o `/account <nombre>`")
         send_whatsapp_message(target_chat, "\n".join(lines))
         return
 
@@ -2779,7 +2780,19 @@ def _handle_account_command(target_chat, session_key, body_clean):
         send_whatsapp_message(target_chat, f"💾 *Cuenta guardada:* {out}")
         return
 
-    if sub == "status":
+    if sub in ("status", "quota"):
+        if arg:
+            profiles, _ = agy_accounts.list_profiles()
+            matched = next((p for p in profiles if (p.get("name") or "").lower() == arg.lower()), None)
+            if not matched:
+                avail = ", ".join(p.get("name", "?") for p in profiles) or "(ninguno)"
+                send_whatsapp_message(target_chat, f"⚠️ Perfil `{arg}` no encontrado. Disponibles: {avail}")
+                return
+            pname = matched["name"]
+            email = matched.get("email") or "sin email"
+            q_full = agy_accounts.format_quota_full(agy_accounts.get_profile_quota(pname, force=True), indent="")
+            send_whatsapp_message(target_chat, f"🔑 *{pname}* — {email}\n\n{q_full}")
+            return
         cur, err = agy_accounts.current_account()
         if cur is None:
             send_whatsapp_message(target_chat, f"⚠️ {err}")
@@ -2788,10 +2801,10 @@ def _handle_account_command(target_chat, session_key, body_clean):
             send_whatsapp_message(target_chat, "⚠️ No hay sesión de agy en este equipo.")
             return
         prof = cur.get("profile") or "(sin perfil)"
-        q_line = ""
+        q_block = ""
         if cur.get("profile"):
-            q_line = "\n📊 " + agy_accounts.format_quota_summary(agy_accounts.get_profile_quota(cur["profile"], force=True))
-        send_whatsapp_message(target_chat, f"🔑 En uso: {cur.get('email')}\n📁 Perfil: {prof}{q_line}")
+            q_block = "\n\n" + agy_accounts.format_quota_full(agy_accounts.get_profile_quota(cur["profile"], force=True), indent="")
+        send_whatsapp_message(target_chat, f"🔑 En uso: {cur.get('email')}\n📁 Perfil: *{prof}*{q_block}")
         return
 
     if sub == "add":
@@ -2814,9 +2827,20 @@ def _handle_account_command(target_chat, session_key, body_clean):
         send_whatsapp_message(target_chat, "Rotación automática: " + ("ON ✅" if auto else "OFF ❌"))
         return
 
+    # Shorthand: /account <profile_name> -> inspect full quota for that profile
+    if sub:
+        profiles, _ = agy_accounts.list_profiles()
+        matched = next((p for p in profiles if (p.get("name") or "").lower() == sub), None)
+        if matched:
+            pname = matched["name"]
+            email = matched.get("email") or "sin email"
+            q_full = agy_accounts.format_quota_full(agy_accounts.get_profile_quota(pname, force=True), indent="")
+            send_whatsapp_message(target_chat, f"🔑 *{pname}* — {email}\n\n{q_full}")
+            return
+
     send_whatsapp_message(
         target_chat,
-        "Comandos: /accounts · /account use <n> · save <n> · add <n> · status · auto on|off",
+        "Comandos: /accounts · /account <nombre> · /account status [nombre] · use <n> · save <n> · add <n> · auto on|off",
     )
 
 
