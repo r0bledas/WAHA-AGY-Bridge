@@ -3058,9 +3058,9 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
             )
             return
 
-        # Command: /compact [undo]
-        if body_clean.lower() in ["/compact", "/compact undo"]:
-            is_undo = body_clean.lower() == "/compact undo"
+        # Command: /compact [disk|undo]
+        if body_clean.lower() in ["/compact", "/compact disk", "/compact undo"]:
+            sub_c = body_clean.lower().split()[1] if len(body_clean.split()) > 1 else ""
             agent_name, _mode = resolve_agent(session_key, target_chat)
             if agent_name != "agy":
                 send_whatsapp_message(
@@ -3071,6 +3071,7 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
             with lock:
                 conv_entry = user_conversations.get(session_key)
                 conv_id = conv_entry.get("id") if isinstance(conv_entry, dict) else None
+                active_model = user_models.get(session_key, DEFAULT_MODEL)
             if not conv_id:
                 send_whatsapp_message(
                     target_chat,
@@ -3081,50 +3082,131 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
             interrupt_active_turn(session_key, reason="Compacting conversation")
             evict_warm_worker(session_key, reason="compacting conversation")
 
-            action_label = "Restaurando backup de" if is_undo else "Compactando"
+            # Disk-only compaction or undo via `agy conversations compact`
+            if sub_c in ("disk", "undo"):
+                is_undo = sub_c == "undo"
+                action_label = "Restaurando backup de" if is_undo else "Compactando en disco"
+                send_whatsapp_message(target_chat, f"🗜️ *{action_label}* `{conv_id[:8]}…`")
+                cmd = [AGY_EXE, "conversations", "compact", "--undo" if is_undo else "--yes", conv_id]
+                try:
+                    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                    res = subprocess.run(
+                        cmd, capture_output=True, text=True, encoding="utf-8",
+                        errors="replace", env=get_agy_env(), timeout=120, creationflags=flags,
+                    )
+                    detail = ((res.stdout or "").strip() or (res.stderr or "").strip() or "(sin salida)")[:1500]
+                    if res.returncode == 0:
+                        done_label = "Backup restaurado" if is_undo else "Compactado en disco"
+                        send_whatsapp_message(target_chat, f"✅ *{done_label}* (`{conv_id[:8]}`)\n\n```\n{detail}\n```")
+                    else:
+                        send_whatsapp_message(target_chat, f"❌ *Error* (exit {res.returncode}):\n\n```\n{detail}\n```")
+                except Exception as e:
+                    send_whatsapp_message(target_chat, f"❌ *Error:* `{e}`")
+                return
+
+            # Real LLM context compaction: summarize active conversation -> seed fresh conversation
             send_whatsapp_message(
                 target_chat,
-                f"🗜️ *{action_label} conversación* `{conv_id[:8]}…`"
+                f"🗜️ *Compactando contexto* de `{conv_id[:8]}…` (resumiendo y abriendo sesión limpia)"
             )
-            cmd = [AGY_EXE, "conversations", "compact", "--undo" if is_undo else "--yes", conv_id]
+            typing_ind = ContinuousTyping(target_chat)
+            typing_ind.start()
             try:
                 flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-                res = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    env=get_agy_env(),
-                    timeout=120,
-                    creationflags=flags,
+                sum_prompt = (
+                    "Produce a concise, high-signal compaction summary of our entire conversation so far "
+                    "so a fresh session can continue seamlessly without losing any context. Include: "
+                    "(1) Main goal & current state, (2) Key technical decisions, file paths, URLs, credentials/config names, "
+                    "(3) Completed work, (4) Open issues or next steps. Do NOT call any tools; output ONLY the summary."
                 )
-                out = (res.stdout or "").strip()
-                err = (res.stderr or "").strip()
-                detail = out or err or "(sin salida)"
-                if len(detail) > 1500:
-                    detail = detail[:1500] + "\n…"
-                if res.returncode == 0:
-                    done_label = "Backup restaurado" if is_undo else "Conversación compactada"
-                    send_whatsapp_message(
-                        target_chat,
-                        f"✅ *{done_label}* (`{conv_id[:8]}`)\n\n```\n{detail}\n```"
-                    )
-                else:
-                    send_whatsapp_message(
-                        target_chat,
-                        f"❌ *Error al ejecutar `/compact`* (exit {res.returncode}):\n\n```\n{detail}\n```"
-                    )
+                sum_cmd = [
+                    AGY_EXE, "-p", sum_prompt,
+                    "--conversation", conv_id,
+                    "--model", active_model,
+                    "--dangerously-skip-permissions",
+                    "--disable-slash-commands",
+                    "--output-format", "json",
+                ]
+                res_sum = subprocess.run(
+                    sum_cmd, capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", env=get_agy_env(), timeout=180, creationflags=flags,
+                )
+                summary_text = ""
+                for line in reversed((res_sum.stdout or "").splitlines()):
+                    line = line.strip()
+                    if line.startswith("{"):
+                        try:
+                            summary_text = (json.loads(line).get("response") or "").strip()
+                            break
+                        except Exception:
+                            pass
+                if not summary_text:
+                    err_detail = ((res_sum.stderr or "").strip() or (res_sum.stdout or "").strip() or f"exit {res_sum.returncode}")[:600]
+                    send_whatsapp_message(target_chat, f"❌ *No se pudo resumir la conversación:*\n```\n{err_detail}\n```")
+                    return
+
+                # Seed a brand-new conversation with the compacted summary
+                seed_prompt = (
+                    f"[COMPACTED CONTEXT FROM PREVIOUS CONVERSATION {conv_id[:8]}]\n\n"
+                    f"{summary_text}\n\n"
+                    "Acknowledge briefly in one sentence that you have the compacted context and are ready to continue. Do not call any tools."
+                )
+                seed_cmd = [
+                    AGY_EXE, "-p", seed_prompt,
+                    "--model", active_model,
+                    "--dangerously-skip-permissions",
+                    "--disable-slash-commands",
+                    "--output-format", "json",
+                ]
+                res_seed = subprocess.run(
+                    seed_cmd, capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", env=get_agy_env(), timeout=120, creationflags=flags,
+                )
+                new_cid = ""
+                new_tokens = 0
+                for line in reversed((res_seed.stdout or "").splitlines()):
+                    line = line.strip()
+                    if line.startswith("{"):
+                        try:
+                            j = json.loads(line)
+                            new_cid = j.get("conversation_id") or ""
+                            u = j.get("usage") or {}
+                            new_tokens = int(u.get("input_tokens") or 0) + int(u.get("cache_read_tokens") or 0)
+                            break
+                        except Exception:
+                            pass
+                if not new_cid:
+                    err_detail = ((res_seed.stderr or "").strip() or (res_seed.stdout or "").strip() or f"exit {res_seed.returncode}")[:600]
+                    send_whatsapp_message(target_chat, f"❌ *No se pudo crear la nueva conversación compactada:*\n```\n{err_detail}\n```")
+                    return
+
+                with lock:
+                    user_conversations[session_key] = {
+                        "id": new_cid,
+                        "source": "agy",
+                        "title": f"Compacted from {conv_id[:8]}",
+                    }
+                    chat_history[session_key] = True
+                    chat = agent_state["chats"].setdefault(session_key, {})
+                    chat["generation"] = int(chat.get("generation", 1)) + 1
+                    save_sessions()
+                    save_agent_state()
+
+                prewarm_session_worker(session_key)
+                tok_note = f" (~`{new_tokens:,}` tokens)" if new_tokens else ""
+                send_whatsapp_message(
+                    target_chat,
+                    f"✅ *Contexto compactado*\n"
+                    f"• Anterior: `{conv_id[:8]}` (guardada en `/conversation`)\n"
+                    f"• Nueva: `{new_cid[:8]}`{tok_note}\n\n"
+                    f"Ya puedes continuar normalmente con memoria intacta."
+                )
             except subprocess.TimeoutExpired:
-                send_whatsapp_message(
-                    target_chat,
-                    "⏱️ `/compact` excedió el tiempo límite (120s)."
-                )
+                send_whatsapp_message(target_chat, "⏱️ `/compact` excedió el tiempo límite.")
             except Exception as e:
-                send_whatsapp_message(
-                    target_chat,
-                    f"❌ *Error al compactar:* `{e}`"
-                )
+                send_whatsapp_message(target_chat, f"❌ *Error al compactar:* `{e}`")
+            finally:
+                typing_ind.stop()
             return
 
         # Command: /token or /tokens
