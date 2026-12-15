@@ -80,7 +80,8 @@ load_dotenv_file(os.path.join(BASE_DIR, ".env"))
 PORT = int(os.environ.get("BRIDGE_PORT", "5055"))
 PASSPHRASE = os.environ.get("BRIDGE_PASSPHRASE", "CHANGE_ME_PASSPHRASE")
 INACTIVITY_TIMEOUT_SECONDS = int(os.environ.get("INACTIVITY_TIMEOUT_SECONDS", "600"))  # 10 minutes session lock
-WAHA_URL = os.environ.get("WAHA_URL", "http://localhost:3001")
+WAHA_URL = os.environ.get("WAHA_URL", "http://127.0.0.1:3001")
+_WAHA_HTTP_SESSION = requests.Session()
 WAHA_API_KEY = os.environ.get("WAHA_API_KEY", "YOUR_WAHA_API_KEY")
 AGY_DIR = os.environ.get("AGY_DIR", r"C:\Users\T450\Downloads\AGY-Portable-v1.6.0-All-Platforms")
 AGY_STREAMING_ENABLED = os.environ.get("AGY_STREAMING_ENABLED", "True").lower() == "true"
@@ -1351,7 +1352,7 @@ class HermesTextStreamer:
     answer (the AGY cumulative-response bug).
     """
 
-    def __init__(self, chat_id, min_chars=400, debounce=2.5):
+    def __init__(self, chat_id, min_chars=400, debounce=0.8):
         self.chat_id = chat_id
         self.min_chars = max(80, int(min_chars))
         self.debounce = max(0.3, float(debounce))
@@ -1983,7 +1984,7 @@ def _send_whatsapp_single_message(chat_id, text):
         "session": "default"
     }
     try:
-        r = requests.post(f"{WAHA_URL}/api/sendText", json=payload, headers=headers, timeout=20)
+        r = _WAHA_HTTP_SESSION.post(f"{WAHA_URL}/api/sendText", json=payload, headers=headers, timeout=20)
         if r.status_code in [200, 201]:
             data = r.json()
             raw_id = data.get("id")
@@ -2006,7 +2007,7 @@ def send_whatsapp_message(chat_id, text):
     for i, chunk in enumerate(chunks):
         _send_whatsapp_single_message(chat_id, chunk)
         if i < len(chunks) - 1:
-            time.sleep(0.35)
+            time.sleep(0.15)
 
 def session_inactivity_watchdog():
     """
@@ -2143,17 +2144,20 @@ class ContinuousTyping:
                 for cid in targets:
                     send_typing_indicator(cid, sess)
                 tick += 1
-                # Wait 4 seconds before the next state-refresh pulse
-                self.stop_event.wait(4.0)
+                # Wait 8 seconds before the next state-refresh pulse
+                self.stop_event.wait(8.0)
 
     def start(self):
         self.thread.start()
 
     def stop(self):
         self.stop_event.set()
-        with requests.Session() as sess:
-            for cid in self._get_target_ids():
-                stop_typing_indicator(cid, sess)
+        targets = self._get_target_ids()
+        def _stop_async():
+            with requests.Session() as sess:
+                for cid in targets:
+                    stop_typing_indicator(cid, sess)
+        threading.Thread(target=_stop_async, daemon=True).start()
 
 def download_media_file(media_dict):
     """Downloads media from WAHA into C:\\waha\\media\\downloads."""
@@ -2848,6 +2852,7 @@ def get_help_message():
         "• `/reasoning` - Show or set thinking level: none, low, high, max (Hermes)\n"
         "• `/reasoning <level>` - e.g. `/reasoning high` (aliases: /thinking, /effort)\n"
         "• `/clear` - Reset context and start a clean session\n"
+        "• `/compact` - Compact/shrink the active AGY conversation (keeps backup; `/compact undo` to restore)\n"
         "• `/status` - Check timeout countdown & active model\n"
         "• `/lock` - Manually lock the session\n"
         "• `/restart` (or `///restart`) - Hard reset & reboot bridge tunnel if unresponsive\n"
@@ -3022,6 +3027,75 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
             )
             return
 
+        # Command: /compact [undo]
+        if body_clean.lower() in ["/compact", "/compact undo"]:
+            is_undo = body_clean.lower() == "/compact undo"
+            agent_name, _mode = resolve_agent(session_key, target_chat)
+            if agent_name != "agy":
+                send_whatsapp_message(
+                    target_chat,
+                    f"⚠️ `/compact` solo está disponible en modo *AGY* (modo actual: `{agent_name}`)."
+                )
+                return
+            with lock:
+                conv_entry = user_conversations.get(session_key)
+                conv_id = conv_entry.get("id") if isinstance(conv_entry, dict) else None
+            if not conv_id:
+                send_whatsapp_message(
+                    target_chat,
+                    "⚠️ No hay una conversación activa de AGY para compactar."
+                )
+                return
+
+            interrupt_active_turn(session_key, reason="Compacting conversation")
+            evict_warm_worker(session_key, reason="compacting conversation")
+
+            action_label = "Restaurando backup de" if is_undo else "Compactando"
+            send_whatsapp_message(
+                target_chat,
+                f"🗜️ *{action_label} conversación* `{conv_id[:8]}…`"
+            )
+            cmd = [AGY_EXE, "conversations", "compact", "--undo" if is_undo else "--yes", conv_id]
+            try:
+                flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                res = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=get_agy_env(),
+                    timeout=120,
+                    creationflags=flags,
+                )
+                out = (res.stdout or "").strip()
+                err = (res.stderr or "").strip()
+                detail = out or err or "(sin salida)"
+                if len(detail) > 1500:
+                    detail = detail[:1500] + "\n…"
+                if res.returncode == 0:
+                    done_label = "Backup restaurado" if is_undo else "Conversación compactada"
+                    send_whatsapp_message(
+                        target_chat,
+                        f"✅ *{done_label}* (`{conv_id[:8]}`)\n\n```\n{detail}\n```"
+                    )
+                else:
+                    send_whatsapp_message(
+                        target_chat,
+                        f"❌ *Error al ejecutar `/compact`* (exit {res.returncode}):\n\n```\n{detail}\n```"
+                    )
+            except subprocess.TimeoutExpired:
+                send_whatsapp_message(
+                    target_chat,
+                    "⏱️ `/compact` excedió el tiempo límite (120s)."
+                )
+            except Exception as e:
+                send_whatsapp_message(
+                    target_chat,
+                    f"❌ *Error al compactar:* `{e}`"
+                )
+            return
+
         # Command: /conversation, /conv, /select, /choose, /pick (and any subcommands/hyphenated variants)
         cmd_lower = body_clean.lower()
         if (
@@ -3181,6 +3255,19 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
             if not matched_id:
                 for m_id, label in models:
                     if arg.lower() in m_id.lower() or arg.lower() in label.lower():
+                        matched_id = m_id
+                        matched_label = label
+                        break
+
+            if not matched_id:
+                arg_clean = re.sub(r"[^a-z0-9]", "", arg.lower())
+                for m_id, label in models:
+                    acronym = "".join(
+                        tok if tok.isdigit() else tok[0]
+                        for tok in re.split(r"[^a-z0-9]+", m_id.lower())
+                        if tok
+                    )
+                    if arg_clean == acronym:
                         matched_id = m_id
                         matched_label = label
                         break
