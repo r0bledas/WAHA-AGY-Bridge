@@ -1,3 +1,4 @@
+import faulthandler
 import json
 import os
 import queue
@@ -6,6 +7,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from collections import deque
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import requests
@@ -60,6 +62,11 @@ if hasattr(sys.stdout, "reconfigure"):
 # Configuration & Environment Loading
 # ==============================================================================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BRIDGE_START_TIME = time.time()
+_restart_lock = threading.Lock()
+_restart_in_progress = False
+_account_cmd_inflight = set()
+_crash_log_fh = None
 
 def load_dotenv_file(dotenv_path):
     if not os.path.exists(dotenv_path):
@@ -83,7 +90,7 @@ INACTIVITY_TIMEOUT_SECONDS = int(os.environ.get("INACTIVITY_TIMEOUT_SECONDS", "6
 WAHA_URL = os.environ.get("WAHA_URL", "http://127.0.0.1:3001")
 _WAHA_HTTP_SESSION = requests.Session()
 WAHA_API_KEY = os.environ.get("WAHA_API_KEY", "YOUR_WAHA_API_KEY")
-AGY_DIR = os.environ.get("AGY_DIR", r"C:\Users\T450\Downloads\AGY-Portable-v1.6.0-All-Platforms")
+AGY_DIR = os.environ.get("AGY_DIR", r"C:\waha\agy-portable")
 AGY_STREAMING_ENABLED = os.environ.get("AGY_STREAMING_ENABLED", "True").lower() == "true"
 AGY_WARM_WORKER_ENABLED = os.environ.get("AGY_WARM_WORKER_ENABLED", "True").lower() == "true"
 AGY_WARM_MAX_WORKERS = int(os.environ.get("AGY_WARM_MAX_WORKERS", "2"))
@@ -1655,7 +1662,15 @@ def _pick_fast_agy_model():
     """Choose a fast live AGY model dynamically (for /btw side-queries)."""
     models = fetch_dynamic_models()
     model_ids = [m_id for m_id, _ in models]
-    for preferred in ("gemini-4-hydrogen-low", "gemini-4-carbon-low", "gemini-4-neon-low"):
+    for preferred in (
+        "gemini-hydrogen-low",
+        "gemini-4-hydrogen-low",
+        "gemini-helium-low",
+        "gemini-carbon-low",
+        "gemini-4-carbon-low",
+        "gemini-neon-low",
+        "gemini-4-neon-low",
+    ):
         if preferred in model_ids:
             return preferred
     for m_id in model_ids:
@@ -1895,7 +1910,7 @@ def flush_all_tool_notes():
 
 # ── Media message batching (multi-image = one turn) ──
 
-def dispatch_message(target_chat, body, sender_name, media_dict=None):
+def dispatch_message(target_chat, body, sender_name, media_dict=None, msg_timestamp=None):
     """Route an incoming message: media messages are debounced/batched."""
     if media_dict:
         with lock:
@@ -1909,7 +1924,7 @@ def dispatch_message(target_chat, body, sender_name, media_dict=None):
             t.start()
         return
     flush_media_batch(target_chat)
-    process_message(target_chat, body, sender_name, None)
+    process_message(target_chat, body, sender_name, None, msg_timestamp=msg_timestamp)
 
 
 def flush_media_batch(target_chat):
@@ -2594,6 +2609,114 @@ def stream_agy_prompt(prompt, target_chat, model=None, continue_session=False, t
             return "(No output generated)"
     return "OK"
 
+_ELEMENT_SHORT_MAP = {
+    "neon": ("n", ("n", "ne")),
+    "carbon": ("c", ("c",)),
+    "helium": ("he", ("he",)),
+    "hydrogen": ("h", ("h", "hy")),
+    "argon": ("a", ("a", "ar")),
+}
+
+_EFFORT_SHORT_MAP = {
+    "low": ("l", ("l",)),
+    "medium": ("m", ("m",)),
+    "high": ("h", ("h",)),
+    "xhigh": ("xh", ("xh", "x")),
+}
+
+
+def _model_shortcuts_for(m_id, label=""):
+    """Return (canonical_short, set_of_all_aliases) for an AGY model ID.
+    Supports numberless periodic-table shortcuts (ghel=Helium, ghl/ghyl=Hydrogen,
+    gnm=Neon, gcm=Carbon, gon/goc=Orchestrator, col/csl=Claude) plus legacy g4* aliases.
+    """
+    low_id = (m_id or "").lower()
+    tokens = [t for t in re.split(r"[^a-z0-9]+", low_id) if t]
+    aliases = set()
+    canonical = ""
+
+    # Raw ID acronym (e.g. gemini-4-hydrogen-low -> g4hl, claude-sonnet-5-5-high -> cs55h)
+    raw_acr = "".join(t if t.isdigit() else t[0] for t in tokens)
+    if raw_acr:
+        aliases.add(raw_acr)
+
+    # Orchestrator models
+    if "orchestrator" in tokens:
+        if "neon" in tokens:
+            canonical = "gon"
+            aliases.update({"gon", "on", "gpon"})
+        else:
+            canonical = "goc"
+            aliases.update({"goc", "oc", "gpo"})
+        return canonical, aliases
+
+    # Gemini element models (with or without version number like '4')
+    if tokens and tokens[0] == "gemini":
+        elem = next((t for t in tokens if t in _ELEMENT_SHORT_MAP), None)
+        effort = next((t for t in reversed(tokens) if t in _EFFORT_SHORT_MAP), None)
+        if elem and effort:
+            elem_canon, elem_variants = _ELEMENT_SHORT_MAP[elem]
+            eff_canon, eff_variants = _EFFORT_SHORT_MAP[effort]
+            canonical = f"g{elem_canon}{eff_canon}"
+            # Remove ambiguous single-letter 'gh*' from Helium so 'ghl' belongs cleanly to Hydrogen
+            if elem == "helium":
+                aliases.discard(f"gh{eff_canon}")
+                for ev in eff_variants:
+                    aliases.discard(f"gh{ev}")
+            for el_v in elem_variants:
+                for ef_v in eff_variants:
+                    aliases.add(f"g{el_v}{ef_v}")
+                    # Keep legacy g4* compatibility even after Google drops '4' from IDs
+                    if elem in ("neon", "carbon", "hydrogen", "argon"):
+                        aliases.add(f"g4{el_v}{ef_v}")
+            return canonical, aliases
+
+    # Claude models (e.g. claude-opus-5-5-high -> coh + co55h)
+    if tokens and tokens[0] == "claude":
+        family = next((t for t in tokens if t in ("opus", "sonnet", "haiku")), None)
+        effort = next((t for t in reversed(tokens) if t in _EFFORT_SHORT_MAP), None)
+        if family and effort:
+            fam_c = family[0]
+            eff_canon, eff_variants = _EFFORT_SHORT_MAP[effort]
+            canonical = f"c{fam_c}{eff_canon}"
+            for ef_v in eff_variants:
+                aliases.add(f"c{fam_c}{ef_v}")
+            return canonical, aliases
+
+    # Generic fallback: digit-stripped acronym
+    nodigit_acr = "".join(t[0] for t in tokens if not t.isdigit())
+    if nodigit_acr:
+        aliases.add(nodigit_acr)
+        canonical = canonical or nodigit_acr
+    return canonical or raw_acr, aliases
+
+
+def _resolve_agy_model(arg, models):
+    """Resolve user /model argument to (m_id, label) using exact, shortcut, or substring match."""
+    arg_low = (arg or "").strip().lower()
+    if not arg_low:
+        return None, None
+
+    # 1. Exact ID or label match
+    for m_id, label in models:
+        if arg_low == m_id.lower() or arg_low == label.lower():
+            return m_id, label
+
+    # 2. Exact shortcut / acronym match (checked before loose substring so 'ghl'/'ghel'/'gnm' are exact)
+    arg_clean = re.sub(r"[^a-z0-9]", "", arg_low)
+    for m_id, label in models:
+        _canon, aliases = _model_shortcuts_for(m_id, label)
+        if arg_clean in aliases:
+            return m_id, label
+
+    # 3. Substring match on ID or label
+    for m_id, label in models:
+        if arg_low in m_id.lower() or arg_low in label.lower():
+            return m_id, label
+
+    return None, None
+
+
 def format_model_list(current_model, force_refresh=False):
     models = fetch_dynamic_models(force_refresh=force_refresh)
 
@@ -2602,9 +2725,11 @@ def format_model_list(current_model, force_refresh=False):
     other_models = []
 
     for m_id, label in models:
-        item = f"`{m_id}` - {label}"
+        short_code, _ = _model_shortcuts_for(m_id, label)
+        short_tag = f" [{short_code}]" if short_code else ""
+        item = f"`{m_id}`{short_tag} - {label}"
         if m_id == current_model:
-            item = f"👉 *{label}* (`{m_id}`) _[ACTIVE]_"
+            item = f"👉 *{label}* (`{m_id}`){short_tag} _[ACTIVE]_"
 
         lower_id = m_id.lower()
         if "gemini" in lower_id:
@@ -2632,8 +2757,7 @@ def format_model_list(current_model, force_refresh=False):
     lines.extend([
         "",
         "💡 *To switch model:*",
-        "Send: `/model <model-name>`",
-        "Example: `/model claude-sonnet-5-5-high`",
+        "Send: `/model <shortcut-or-id>` (e.g. `/model gnm`, `/model ghel`, `/model ghl`, `/model csh`)",
         "",
         "🔄 *To refresh live list from Google:*",
         "Send: `/model refresh`"
@@ -2645,6 +2769,13 @@ def handle_tunnel_restart(target_chat):
     Handles remote hard restart of the AGY bridge tunnel.
     Can be invoked via '///restart' from WhatsApp to recover if AGY hangs.
     """
+    global _restart_in_progress
+    with _restart_lock:
+        if _restart_in_progress:
+            print(f"[Bridge] Ignoring duplicate restart request from {target_chat} (restart already in progress).", flush=True)
+            return
+        _restart_in_progress = True
+
     print(f"[Bridge] Remote hard restart requested by {target_chat}!", flush=True)
     send_whatsapp_message(
         target_chat,
@@ -2674,16 +2805,58 @@ def handle_tunnel_restart(target_chat):
     except Exception:
         pass
 
-    # Launch detached restart worker via WMI so it outlives this process
+    # Launch detached restart worker via WMI so it outlives this process.
+    # IMPORTANT: Do NOT use -RedirectStandardOutput/-RedirectStandardError on bridge_stdout.log;
+    # agy_bridge.py opens those logs in append mode inside enforce_singleton_and_logging().
     restart_script = os.path.join(BASE_DIR, "restart_tunnel_worker.ps1")
     ps_content = (
-        "Start-Sleep -Seconds 3\n"
+        "$logFile = 'C:\\waha\\restart_worker.log'\n"
+        "function Write-Log($msg) {\n"
+        "    try { Add-Content -Path $logFile -Value \"[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $msg\" -Encoding UTF8 } catch {}\n"
+        "}\n"
+        "Write-Log \"Restart worker started (PID=$PID). Waiting 2s...\"\n"
+        "Start-Sleep -Seconds 2\n"
         "$pids = Get-CimInstance Win32_Process | Where-Object { ($_.CommandLine -like '*agy_bridge.py*' -or $_.CommandLine -like '*supervisor.py*') -and $_.ProcessId -ne $PID } | Select-Object -ExpandProperty ProcessId\n"
         "foreach ($p in $pids) {\n"
+        "    Write-Log \"Stopping PID=$p\"\n"
         "    try { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue } catch {}\n"
         "}\n"
-        "Start-Sleep -Seconds 1\n"
-        "Start-Process -FilePath 'C:\\Program Files\\Python311\\python.exe' -ArgumentList '-u C:\\waha\\agy_bridge.py' -WorkingDirectory 'C:\\waha' -WindowStyle Hidden -RedirectStandardOutput 'C:\\waha\\bridge_stdout.log' -RedirectStandardError 'C:\\waha\\bridge_stderr.log'\n"
+        "# Wait up to 5s for port 5055 to be released\n"
+        "for ($i = 0; $i -lt 10; $i++) {\n"
+        "    $busy = Get-NetTCPConnection -LocalPort 5055 -State Listen -ErrorAction SilentlyContinue\n"
+        "    if (-not $busy) { break }\n"
+        "    Start-Sleep -Milliseconds 500\n"
+        "}\n"
+        "function Start-BridgeOnce {\n"
+        "    try {\n"
+        "        $proc = Start-Process -FilePath 'C:\\Program Files\\Python311\\python.exe' -ArgumentList '-u','C:\\waha\\agy_bridge.py' -WorkingDirectory 'C:\\waha' -WindowStyle Hidden -PassThru\n"
+        "        Write-Log \"Launched agy_bridge.py (PID=$($proc.Id))\"\n"
+        "    } catch {\n"
+        "        Write-Log \"Start-Process failed: $($_.Exception.Message)\"\n"
+        "    }\n"
+        "}\n"
+        "Start-BridgeOnce\n"
+        "# Verify port 5055 comes up within 10s, retry once if needed\n"
+        "$healthy = $false\n"
+        "for ($attempt = 1; $attempt -le 2; $attempt++) {\n"
+        "    for ($w = 0; $w -lt 20; $w++) {\n"
+        "        Start-Sleep -Milliseconds 500\n"
+        "        if (Get-NetTCPConnection -LocalPort 5055 -State Listen -ErrorAction SilentlyContinue) {\n"
+        "            $healthy = $true\n"
+        "            break\n"
+        "        }\n"
+        "    }\n"
+        "    if ($healthy) {\n"
+        "        Write-Log \"Bridge healthy on port 5055 (attempt $attempt).\"\n"
+        "        break\n"
+        "    }\n"
+        "    if ($attempt -eq 1) {\n"
+        "        Write-Log \"Port 5055 not listening after 10s; retrying launch...\"\n"
+        "        Start-BridgeOnce\n"
+        "    } else {\n"
+        "        Write-Log \"ERROR: Bridge failed to listen on port 5055 after 2 attempts.\"\n"
+        "    }\n"
+        "}\n"
     )
     try:
         with open(restart_script, "w", encoding="utf-8") as f:
@@ -2701,6 +2874,8 @@ def handle_tunnel_restart(target_chat):
         )
     except Exception as e:
         print(f"[Bridge] Exception triggering WMI restart: {e}", flush=True)
+        with _restart_lock:
+            _restart_in_progress = False
 
 def _fmt_cooldown(secs):
     if secs <= 0:
@@ -2766,8 +2941,14 @@ def _handle_account_command(target_chat, session_key, body_clean):
         if rc != 0:
             send_whatsapp_message(target_chat, f"⚠️ {out or 'No se pudo cambiar de cuenta.'}")
             return
-        evict_all_warm_workers(reason=f"account switched to {arg}")
-        prewarm_session_worker(session_key)
+        try:
+            evict_all_warm_workers(reason=f"account switched to {arg}")
+        except Exception as exc:
+            print(f"[Bridge] Warning evicting warm workers after account switch: {exc}", flush=True)
+        try:
+            prewarm_session_worker(session_key)
+        except Exception as exc:
+            print(f"[Bridge] Warning prewarming worker after account switch: {exc}", flush=True)
         send_whatsapp_message(target_chat, f"🔄 *Cuenta activa:* {out}")
         return
 
@@ -2892,7 +3073,7 @@ def get_help_message():
         "Attach any PDF, code, document, or image with your prompt to have the agent analyze it directly!"
     )
 
-def process_message(target_chat, body, sender_name, media_dict=None, media_paths=None):
+def process_message(target_chat, body, sender_name, media_dict=None, media_paths=None, msg_timestamp=None):
     session_key = canonical_chat_id(target_chat)
     now = time.time()
     body_clean = body.strip()
@@ -2900,6 +3081,9 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
     # Step 0: Remote Hard Restart Command ("///restart" or "/restart")
     # Allows recovering the tunnel remotely even if a task hangs or session expires
     if body_clean.lower() in ("///restart", "/restart") or body_clean.lower().startswith(("/restart ", "///restart ")):
+        if msg_timestamp is not None and msg_timestamp < (BRIDGE_START_TIME - 3):
+            print(f"[Bridge] Ignoring stale replayed restart command from {target_chat} (msg_ts={msg_timestamp}, start={BRIDGE_START_TIME:.0f})", flush=True)
+            return
         passphrase_arg = body_clean.split(maxsplit=1)[1].strip() if " " in body_clean else ""
         is_self = (session_key == "self")
         with lock:
@@ -2985,6 +3169,9 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
 
         # Command: /stop, /cancel, /halt
         if body_clean.lower() in ["/stop", "/cancel", "/halt"]:
+            if msg_timestamp is not None and msg_timestamp < (BRIDGE_START_TIME - 3):
+                print(f"[Bridge] Ignoring stale replayed /stop from {target_chat} (msg_ts={msg_timestamp}, start={BRIDGE_START_TIME:.0f})", flush=True)
+                return
             interrupted = interrupt_active_turn(session_key, reason="Stopped by user command")
             evict_warm_worker(session_key, reason="stopped by user")
             with lock:
@@ -3316,7 +3503,23 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
                     "⚠️ accounts.ps1 no está en AGY_DIR\\Windows (¿release de AGY-Portable muy vieja?).",
                 )
                 return
-            _handle_account_command(target_chat, session_key, body_clean)
+            with lock:
+                if session_key in _account_cmd_inflight:
+                    send_whatsapp_message(target_chat, "⏳ Ya hay un comando /account en curso, espera unos segundos...")
+                    return
+                _account_cmd_inflight.add(session_key)
+
+            def _run_account_bg(tc=target_chat, sk=session_key, bc=body_clean):
+                try:
+                    _handle_account_command(tc, sk, bc)
+                except Exception as exc:
+                    print(f"[Bridge] Error in /account background handler: {exc}", flush=True)
+                    send_whatsapp_message(tc, f"⚠️ Error en /account: {exc}")
+                finally:
+                    with lock:
+                        _account_cmd_inflight.discard(sk)
+
+            threading.Thread(target=_run_account_bg, daemon=True).start()
             return
 
         # Command: /host, /hosts (SSH target selector, owner-only)
@@ -3423,36 +3626,9 @@ def process_message(target_chat, body, sender_name, media_dict=None, media_paths
                 send_whatsapp_message(target_chat, reply)
                 return
 
-            # Find matching model from dynamic list
+            # Find matching model from dynamic list (exact, element/numberless shortcut, or substring)
             models = fetch_dynamic_models()
-            matched_id = None
-            matched_label = None
-
-            for m_id, label in models:
-                if arg.lower() == m_id.lower() or arg.lower() == label.lower():
-                    matched_id = m_id
-                    matched_label = label
-                    break
-
-            if not matched_id:
-                for m_id, label in models:
-                    if arg.lower() in m_id.lower() or arg.lower() in label.lower():
-                        matched_id = m_id
-                        matched_label = label
-                        break
-
-            if not matched_id:
-                arg_clean = re.sub(r"[^a-z0-9]", "", arg.lower())
-                for m_id, label in models:
-                    acronym = "".join(
-                        tok if tok.isdigit() else tok[0]
-                        for tok in re.split(r"[^a-z0-9]+", m_id.lower())
-                        if tok
-                    )
-                    if arg_clean == acronym:
-                        matched_id = m_id
-                        matched_label = label
-                        break
+            matched_id, matched_label = _resolve_agy_model(arg, models)
 
             if matched_id:
                 with lock:
@@ -3938,10 +4114,15 @@ def handle_webhook_payload(post_data):
         return
 
     sender_name = payload.get("_data", {}).get("notifyName", "User")
+    msg_ts = payload.get("timestamp")
+    try:
+        msg_ts = float(msg_ts) if msg_ts is not None else None
+    except (TypeError, ValueError):
+        msg_ts = None
     safe_body = body.replace(PASSPHRASE, "***") if isinstance(body, str) else ""
     print(f"[Bridge] Webhook incoming from {from_chat} (media={has_media}): {safe_body[:50]!r}", flush=True)
 
-    dispatch_message(target_chat, body, sender_name, media_dict)
+    dispatch_message(target_chat, body, sender_name, media_dict, msg_timestamp=msg_ts)
 
 class BridgeHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
@@ -4042,8 +4223,42 @@ def enforce_singleton_and_logging():
     try:
         stdout_log = os.path.join(BASE_DIR, "bridge_stdout.log")
         stderr_log = os.path.join(BASE_DIR, "bridge_stderr.log")
+        crash_log = os.path.join(BASE_DIR, "bridge_crash.log")
         sys.stdout = open(stdout_log, "a", encoding="utf-8", errors="replace", buffering=1)
         sys.stderr = open(stderr_log, "a", encoding="utf-8", errors="replace", buffering=1)
+        global _crash_log_fh
+        _crash_log_fh = open(crash_log, "a", encoding="utf-8", errors="replace", buffering=1)
+        try:
+            faulthandler.enable(file=_crash_log_fh, all_threads=True)
+        except Exception:
+            pass
+
+        def _log_crash(kind, exc_type, exc_value, exc_tb):
+            ts_s = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            text = f"\n[{ts_s}] UNHANDLED {kind} (PID={my_pid}):\n" + "".join(
+                traceback.format_exception(exc_type, exc_value, exc_tb)
+            )
+            try:
+                _crash_log_fh.write(text)
+                _crash_log_fh.flush()
+            except Exception:
+                pass
+            try:
+                sys.stderr.write(text)
+                sys.stderr.flush()
+            except Exception:
+                pass
+
+        sys.excepthook = lambda t, v, tb: _log_crash("MAIN_EXCEPTION", t, v, tb)
+        if hasattr(threading, "excepthook"):
+            threading.excepthook = lambda args: _log_crash(
+                f"THREAD_EXCEPTION({getattr(args.thread, 'name', '?')})",
+                args.exc_type,
+                args.exc_value,
+                args.exc_traceback,
+            )
+        ts_start = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        print(f"\n[{ts_start}] === AGY Bridge starting (PID={my_pid}) ===", flush=True)
     except Exception:
         pass
 

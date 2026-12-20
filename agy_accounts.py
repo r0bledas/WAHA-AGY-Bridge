@@ -24,7 +24,7 @@ import urllib.request
 _VAULT_LOCK = threading.Lock()
 
 # Configured by agy_bridge at import time; defaults mirror agy_bridge.
-AGY_DIR = os.environ.get("AGY_DIR", r"C:\Users\T450\Downloads\AGY-Portable-v1.6.0-All-Platforms")
+AGY_DIR = os.environ.get("AGY_DIR", r"C:\waha\agy-portable")
 def _resolve_accounts_ps1(agy_dir):
     p_v3 = os.path.join(agy_dir, "core", "win", "accounts.ps1")
     if os.path.isfile(p_v3):
@@ -53,7 +53,7 @@ def available():
     return os.path.isfile(ACCOUNTS_PS1)
 
 
-def _run(*args, timeout=90):
+def _run(*args, timeout=25):
     cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
            "-File", ACCOUNTS_PS1] + list(args)
     try:
@@ -276,7 +276,7 @@ def _parse_usage_json(data):
     return out
 
 
-def _run_agy_usage(timeout=20):
+def _run_agy_usage(timeout=15):
     exe = _agy_exe_path()
     if not os.path.isfile(exe):
         return None, "agy.exe not found"
