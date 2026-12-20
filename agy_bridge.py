@@ -2644,10 +2644,10 @@ def _model_shortcuts_for(m_id, label=""):
     if "orchestrator" in tokens:
         if "neon" in tokens:
             canonical = "gon"
-            aliases.update({"gon", "on", "gpon"})
+            aliases.update({"gon", "on", "gpon", "orne", "georne"})
         else:
             canonical = "goc"
-            aliases.update({"goc", "oc", "gpo"})
+            aliases.update({"goc", "oc", "gpo", "orca", "georca"})
         return canonical, aliases
 
     # Gemini element models (with or without version number like '4')
@@ -2663,6 +2663,9 @@ def _model_shortcuts_for(m_id, label=""):
                 aliases.discard(f"gh{eff_canon}")
                 for ev in eff_variants:
                     aliases.discard(f"gh{ev}")
+            # 2-letter syllable style: GeHeLo, GeHyLo, GeNeMe, GeCaHi, GeHeXh, etc.
+            eff_2 = "xh" if effort == "xhigh" else effort[:2]
+            aliases.add(f"ge{elem[:2]}{eff_2}")
             for el_v in elem_variants:
                 for ef_v in eff_variants:
                     aliases.add(f"g{el_v}{ef_v}")
@@ -2671,7 +2674,7 @@ def _model_shortcuts_for(m_id, label=""):
                         aliases.add(f"g4{el_v}{ef_v}")
             return canonical, aliases
 
-    # Claude models (e.g. claude-opus-5-5-high -> coh + co55h)
+    # Claude models (e.g. claude-opus-5-5-high -> coh + co55h + clophi)
     if tokens and tokens[0] == "claude":
         family = next((t for t in tokens if t in ("opus", "sonnet", "haiku")), None)
         effort = next((t for t in reversed(tokens) if t in _EFFORT_SHORT_MAP), None)
@@ -2679,6 +2682,7 @@ def _model_shortcuts_for(m_id, label=""):
             fam_c = family[0]
             eff_canon, eff_variants = _EFFORT_SHORT_MAP[effort]
             canonical = f"c{fam_c}{eff_canon}"
+            aliases.add(f"cl{family[:2]}{effort[:2]}")
             for ef_v in eff_variants:
                 aliases.add(f"c{fam_c}{ef_v}")
             return canonical, aliases
